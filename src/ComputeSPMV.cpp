@@ -49,19 +49,16 @@
 #include "ComputeSPMV.hpp"
 #include "ExchangeHalo.hpp"
 
-#include <cstring>
 #include <hip/hip_runtime.h>
 
-// Interleaved: blocks of all colors covering the same region of the grid run
-// together, which keeps the gathered vector entries in cache
-#define LAUNCH_SPMV_ELL(blocksize, width, interleaved)                                                \
+// Blocks of all colors covering the same region of the grid run together,
+// which keeps the gathered vector entries in cache
+#define LAUNCH_SPMV_ELL(kernel, blocksize, width)                                                     \
     {                                                                                                 \
-        dim3 blocks = interleaved                                                                     \
-                          ? dim3(A.nblocks, (A.localNumberOfRows - 1) / (A.nblocks * blocksize) + 1) \
-                          : dim3((A.localNumberOfRows - 1) / blocksize + 1);                          \
+        dim3 blocks = dim3(A.nblocks, (A.localNumberOfRows - 1) / (A.nblocks * blocksize) + 1);       \
         dim3 threads(blocksize);                                                                      \
                                                                                                       \
-        kernel_spmv_ell<blocksize, width, interleaved><<<blocks, threads, 0, stream_interior>>>(      \
+        kernel<blocksize, width><<<blocks, threads, 0, stream_interior>>>(                            \
             A.localNumberOfRows,                                                                      \
             A.localNumberOfRows / A.nblocks,                                                          \
             A.ell_col_ind,                                                                            \
@@ -132,62 +129,23 @@ __global__ void kernel_spmv_ell_coarse(index_int_t size,
     __builtin_nontemporal_store(sum, y + row);
 }
 
-template<int UF>
-__device__ void spmv_unroller(index_int_t m,
-                              global_int_t& idx,
-                              double& sum,
-                              const index_int_t* __restrict__ ell_col_ind,
-                              const double* __restrict__ ell_val,
-                              const double* __restrict__ x) {
-
-    index_int_t cols[UF];
-    index_int_t inbounds_mask = 0;
-    global_int_t idx_start = idx;
-    #pragma unroll UF
-    for(int q = 0; q < UF; q++)
-    {
-        cols[q] = __builtin_nontemporal_load(&ell_col_ind[idx]);
-        // test values here to unroll
-        index_int_t inbounds = (cols[q] >= 0 && cols[q] < m);
-        inbounds_mask |= (inbounds << q);
-        idx += m;
-    }
-    idx = idx_start - m;
-    #pragma unroll UF
-    for (index_int_t q = 0; q < UF; ++q) {
-        idx += m;
-        if (!(inbounds_mask & (1 << q))) {
-            continue;
-        }
-        // Every entry above offset is zero
-        sum = fma(__builtin_nontemporal_load(&ell_val[idx]),
-                  x[cols[q]],
-                  sum);
-    }
-    idx += m;
-}
-
-template <unsigned int BLOCKSIZE, unsigned int WIDTH, bool INTERLEAVED, bool UNROLL=true>
+// Padding entries are multiplied by zero instead of being skipped by a branch
+template <unsigned int BLOCKSIZE, unsigned int WIDTH>
 __launch_bounds__(BLOCKSIZE)
-__global__ void kernel_spmv_ell(index_int_t m,
-                                index_int_t rows_per_block,
-                                const index_int_t* __restrict__ ell_col_ind,
-                                const double* __restrict__ ell_val,
-                                const double* __restrict__ x,
-                                double* __restrict__ y)
+__global__ void kernel_spmv_ell_branchfree(index_int_t m,
+                                           index_int_t rows_per_block,
+                                           const index_int_t* __restrict__ ell_col_ind,
+                                           const double* __restrict__ ell_val,
+                                           const double* __restrict__ x,
+                                           double* __restrict__ y)
 {
-    index_int_t row = blockIdx.x * BLOCKSIZE + threadIdx.x;
+    // blockIdx.x selects the color block, blockIdx.y the position within it
+    index_int_t row = BLOCKSIZE * blockIdx.y + blockIdx.x * rows_per_block + threadIdx.x;
 
-    if(INTERLEAVED)
+    // Rows past the end of this color block belong to the next one
+    if(blockIdx.x + 1 < gridDim.x && row >= (index_int_t)(blockIdx.x + 1) * rows_per_block)
     {
-        // Applies for chunks of BLOCKSIZE * nblocks
-        index_int_t color_block_offset = BLOCKSIZE * blockIdx.y;
-
-        // Applies for chunks of BLOCKSIZE and restarts for each color_block_offset
-        index_int_t thread_block_offset = blockIdx.x * rows_per_block;
-
-        // Row entry point
-        row = color_block_offset + thread_block_offset + threadIdx.x;
+        return;
     }
 
     if(row >= m)
@@ -198,27 +156,17 @@ __global__ void kernel_spmv_ell(index_int_t m,
     double sum = 0.0;
     global_int_t idx = row;
 
-    if (UNROLL) {
-        spmv_unroller<6>(m, idx, sum, ell_col_ind, ell_val, x);
-        spmv_unroller<6>(m, idx, sum, ell_col_ind, ell_val, x);
-        spmv_unroller<6>(m, idx, sum, ell_col_ind, ell_val, x);
-        spmv_unroller<6>(m, idx, sum, ell_col_ind, ell_val, x);
-        spmv_unroller<3>(m, idx, sum, ell_col_ind, ell_val, x);
-    } else {
-        #pragma unroll
-        for(index_int_t p = 0; p < WIDTH; ++p)
-        {
-            index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+#pragma unroll
+    for(index_int_t p = 0; p < WIDTH; ++p)
+    {
+        index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+        double val = __builtin_nontemporal_load(ell_val + idx);
+        bool valid = col >= 0 && col < m;
 
-            if(col >= 0 && col < m)
-            {
-                sum = fma(__builtin_nontemporal_load(ell_val + idx), x[col], sum);
-            }
+        sum = fma(valid ? val : 0.0, x[valid ? col : row], sum);
 
-            idx += m;
-        }
+        idx += m;
     }
-
 
     __builtin_nontemporal_store(sum, y + row);
 }
@@ -261,20 +209,6 @@ __global__ void kernel_spmv_halo(index_int_t m,
     y[perm[halo_row_ind[row]]] += sum;
 }
 
-// On gfx9 (CDNA) GPUs, plain row order is faster than interleaving the colors
-static bool InterleaveColors()
-{
-    static const bool interleave = [] {
-        int device;
-        hipDeviceProp_t prop;
-        HIP_CHECK(hipGetDevice(&device));
-        HIP_CHECK(hipGetDeviceProperties(&prop, device));
-        return strncmp(prop.gcnArchName, "gfx9", 4) != 0;
-    }();
-
-    return interleave;
-}
-
 /*!
   Routine to compute sparse matrix vector product y = Ax where:
   Precondition: First call exchange_externals to get off-processor values of x
@@ -307,8 +241,7 @@ int ComputeSPMV(const SparseMatrix& A, Vector& x, Vector& y)
     {
         if(A.ell_width == 27)
         {
-            if(InterleaveColors()) LAUNCH_SPMV_ELL(1024, 27, true)
-            else                   LAUNCH_SPMV_ELL(1024, 27, false)
+            LAUNCH_SPMV_ELL(kernel_spmv_ell_branchfree, 1024, 27)
         }
     }
 

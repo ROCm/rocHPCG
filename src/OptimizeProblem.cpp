@@ -50,6 +50,7 @@
 #include "OptimizeProblem.hpp"
 #include "Permute.hpp"
 #include "MultiColoring.hpp"
+#include "ComputeSYMGS.hpp"
 
 /*!
   Optimizes the data structures used for CG iteration to increase the
@@ -94,6 +95,9 @@ int OptimizeProblem(SparseMatrix & A, CGData & data, Vector & b, Vector & x, Vec
     HIP_CHECK(deviceDefrag((void**)&A.d_elementsToSend, sizeof(index_int_t) * A.totalToBeSent));
 #endif
 
+    // Row entries visited by the branch-free sweeps
+    ExtractSweepLengths(A);
+
     // Permute vectors
     PermuteVector(A.localNumberOfRows, b, A.perm);
     PermuteVector(A.localNumberOfRows, xexact, A.perm);
@@ -133,6 +137,9 @@ int OptimizeProblem(SparseMatrix & A, CGData & data, Vector & b, Vector & x, Vec
         HIP_CHECK(deviceDefrag((void**)&M->d_send_buffer, sizeof(double) * M->totalToBeSent));
         HIP_CHECK(deviceDefrag((void**)&M->d_elementsToSend, sizeof(index_int_t) * M->totalToBeSent));
 #endif
+
+        // Row entries visited by the branch-free sweeps
+        ExtractSweepLengths(*M);
 
         // Go to next level in hierarchy
         M = M->Ac;

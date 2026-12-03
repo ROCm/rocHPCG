@@ -30,6 +30,7 @@
 #define UTILS_HPP
 
 #include <cstdio>
+#include <cstring>
 #include <hip/hip_runtime_api.h>
 
 #include "Memory.hpp"
@@ -97,6 +98,25 @@ inline void exit_if_HPCG_ERROR(int  err) {
   if(err != 0) {
     std::exit(1);
   }
+}
+
+// Whether the architecture name of the device starts with prefix
+inline bool ArchStartsWith(const char* prefix)
+{
+    int device;
+    hipDeviceProp_t prop;
+    HIP_CHECK(hipGetDevice(&device));
+    HIP_CHECK(hipGetDeviceProperties(&prop, device));
+
+    return strncmp(prop.gcnArchName, prefix, strlen(prefix)) == 0;
+}
+
+// Whether the sweeps and the fused restriction use their branch-free variant
+inline bool BranchFreeRows()
+{
+    static const bool branchfree = ArchStartsWith("gfx125");
+
+    return branchfree;
 }
 
 #endif // UTILS_HPP

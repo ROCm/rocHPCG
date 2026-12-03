@@ -153,6 +153,8 @@ struct SparseMatrix_STRUCT {
   index_int_t* sizes; //!< Number of rows of independent sets
   index_int_t* offsets; //!< Pointer to the first row of each independent set
   index_int_t* perm; //!< Permutation obtained by independent set
+  index_int_t* lower_len; //!< Row entries visited by the branch-free forward sweep
+  index_int_t* upper_len; //!< Row entries visited by the branch-free backward sweep
 };
 typedef struct SparseMatrix_STRUCT SparseMatrix;
 
@@ -217,6 +219,8 @@ inline void InitializeSparseMatrix(SparseMatrix & A, Geometry * geom) {
   A.sizes = NULL;
   A.offsets = NULL;
   A.perm = NULL;
+  A.lower_len = NULL;
+  A.upper_len = NULL;
 
   return;
 }
@@ -325,6 +329,8 @@ inline void DeleteMatrix(SparseMatrix & A) {
 
   delete[] A.sizes;
   delete[] A.offsets;
+  delete[] A.lower_len;
+  delete[] A.upper_len;
 
   return;
 }

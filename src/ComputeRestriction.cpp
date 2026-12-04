@@ -37,17 +37,16 @@
 
 #include <hip/hip_runtime.h>
 
-#define LAUNCH_FUSED_RESTRICT_SPMV(blocksize, width)                                           \
+#define LAUNCH_FUSED_RESTRICT_SPMV(kernel, blocksize, width)                                   \
     {                                                                                          \
         dim3 blocks((A.mgData->rc->localLength - 1) / blocksize + 1);                          \
         dim3 threads(blocksize);                                                               \
                                                                                                \
-        kernel_fused_restrict_spmv<blocksize, width><<<blocks, threads, 0, stream_interior>>>( \
+        kernel<blocksize, width><<<blocks, threads, 0, stream_interior>>>(                     \
             A.mgData->rc->localLength,                                                         \
             A.mgData->d_f2cOperator,                                                           \
             rf.d_values,                                                                       \
             A.localNumberOfRows,                                                               \
-            A.localNumberOfColumns,                                                            \
             A.ell_col_ind,                                                                     \
             A.ell_val,                                                                         \
             xf.d_values,                                                                       \
@@ -78,13 +77,47 @@ __global__ void kernel_restrict(index_int_t size,
     coarse[perm_coarse[idx_coarse]] = fine[idx_fine] - data[idx_fine];
 }
 
-template <unsigned int BLOCKSIZE, unsigned int WIDTH>
+template<int UF>
+__device__ void spmv_unroller(index_int_t m,
+                              global_int_t& idx,
+                              double& sum,
+                              const index_int_t* __restrict__ ell_col_ind,
+                              const double* __restrict__ ell_val,
+                              const double* __restrict__ x) {
+
+    index_int_t cols[UF];
+    index_int_t inbounds_mask = 0;
+    global_int_t idx_start = idx;
+    #pragma unroll UF
+    for(int q = 0; q < UF; q++)
+    {
+        cols[q] = __builtin_nontemporal_load(&ell_col_ind[idx]);
+        // test values here to unroll
+        index_int_t inbounds = (cols[q] >= 0 && cols[q] < m);
+        inbounds_mask |= (inbounds << q);
+        idx += m;
+    }
+    idx = idx_start - m;
+    #pragma unroll UF
+    for (index_int_t q = 0; q < UF; ++q) {
+        idx += m;
+        if (!(inbounds_mask & (1 << q))) {
+            continue;
+        }
+        // Every entry above offset is zero
+        sum = fma(-__builtin_nontemporal_load(&ell_val[idx]),
+                  x[cols[q]],
+                  sum);
+    }
+    idx += m;
+}
+
+template <unsigned int BLOCKSIZE, unsigned int WIDTH, bool UNROLL=true>
 __launch_bounds__(BLOCKSIZE)
 __global__ void kernel_fused_restrict_spmv(index_int_t size,
                                            const index_int_t* f2cOperator,
                                            const double* fine,
                                            index_int_t m,
-                                           index_int_t n,
                                            const index_int_t* __restrict__ ell_col_ind,
                                            const double* ell_val,
                                            const double* xf,
@@ -105,17 +138,70 @@ __global__ void kernel_fused_restrict_spmv(index_int_t size,
 
     double sum = __builtin_nontemporal_load(fine + idx_perm_fine);
 
-    local_int_t idx = idx_perm_fine;
+    global_int_t idx = idx_perm_fine;
+
+    if (UNROLL) {
+        spmv_unroller<6>(m, idx, sum, ell_col_ind, ell_val, xf);
+        spmv_unroller<6>(m, idx, sum, ell_col_ind, ell_val, xf);
+        spmv_unroller<6>(m, idx, sum, ell_col_ind, ell_val, xf);
+        spmv_unroller<6>(m, idx, sum, ell_col_ind, ell_val, xf);
+        spmv_unroller<3>(m, idx, sum, ell_col_ind, ell_val, xf);
+    } else {
+        #pragma unroll
+        for(index_int_t p = 0; p < WIDTH; ++p)
+        {
+            index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+
+            if(col >= 0 && col < m)
+            {
+                sum = fma(-__builtin_nontemporal_load(ell_val + idx), xf[col], sum);
+            }
+
+            idx += m;
+        }
+    }
+
+    __builtin_nontemporal_store(sum, coarse + idx_perm_coarse);
+}
+
+// Branch-free variant of kernel_fused_restrict_spmv
+template <unsigned int BLOCKSIZE, unsigned int WIDTH>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_fused_restrict_spmv_branchfree(index_int_t size,
+                                                      const index_int_t* f2cOperator,
+                                                      const double* fine,
+                                                      index_int_t m,
+                                                      const index_int_t* __restrict__ ell_col_ind,
+                                                      const double* ell_val,
+                                                      const double* xf,
+                                                      double* coarse,
+                                                      const index_int_t* __restrict__ perm_fine,
+                                                      const index_int_t* __restrict__ perm_coarse)
+{
+    index_int_t idx_coarse = blockIdx.x * BLOCKSIZE + threadIdx.x;
+
+    if(idx_coarse >= size)
+    {
+        return;
+    }
+
+    index_int_t idx_fine      = __builtin_nontemporal_load(f2cOperator + idx_coarse);
+    index_int_t idx_perm_fine = __builtin_nontemporal_load(perm_fine + idx_fine);
+    index_int_t idx_perm_coarse = __builtin_nontemporal_load(perm_coarse + idx_coarse);
+
+    double sum = __builtin_nontemporal_load(fine + idx_perm_fine);
+
+    global_int_t idx = idx_perm_fine;
 
 #pragma unroll
     for(index_int_t p = 0; p < WIDTH; ++p)
     {
         index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+        double val = __builtin_nontemporal_load(ell_val + idx);
+        bool valid = col >= 0 && col < m;
 
-        if(col >= 0 && col < m)
-        {
-            sum = fma(-__builtin_nontemporal_load(ell_val + idx), xf[col], sum);
-        }
+        double prod = fma(-val, xf[valid ? col : idx_perm_fine], sum);
+        sum = valid ? prod : sum;
 
         idx += m;
     }
@@ -155,7 +241,7 @@ __global__ void kernel_fused_restrict_spmv_halo(index_int_t m,
 
     for(index_int_t p = 0; p < halo_width; ++p)
     {
-        local_int_t idx = (local_int_t)p * m + row;
+        index_int_t idx = p * m + row;
         index_int_t col = halo_col_ind[idx];
 
         if(col >= 0 && col < n)
@@ -205,7 +291,11 @@ int ComputeFusedSpMVRestriction(const SparseMatrix& A, const Vector& rf, Vector&
     }
 #endif
 
-    if(A.ell_width == 27) LAUNCH_FUSED_RESTRICT_SPMV(1024, 27);
+    if(A.ell_width == 27)
+    {
+        if(BranchFreeRows()) LAUNCH_FUSED_RESTRICT_SPMV(kernel_fused_restrict_spmv_branchfree, 1024, 27)
+        else                 LAUNCH_FUSED_RESTRICT_SPMV(kernel_fused_restrict_spmv, 1024, 27)
+    }
 
 #ifndef HPCG_NO_MPI
     if(A.geom->size > 1)

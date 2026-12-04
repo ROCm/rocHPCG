@@ -49,4 +49,7 @@
 int ComputeSYMGS(const SparseMatrix & A, const Vector& r, Vector& x);
 int ComputeSYMGSZeroGuess(const SparseMatrix & A, const Vector& r, Vector& x);
 
+// Row entries visited by the branch-free sweeps, needs ExtractDiagonal
+void ExtractSweepLengths(SparseMatrix& A);
+
 #endif // COMPUTESYMGS_HPP

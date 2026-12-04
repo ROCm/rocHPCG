@@ -293,24 +293,25 @@ void JPLColoring(SparseMatrix& A)
         kernel_count_color_part1<256><<<256, 256>>>(m, color1, A.perm, tmp);
         kernel_count_color_part2<256><<<1, 256>>>(tmp);
 
-        // Copy colored max vertices for current iteration to host
-        HIP_CHECK(hipMemcpy(&A.sizes[A.nblocks], tmp, sizeof(index_int_t), hipMemcpyDeviceToHost));
+        // Copy colored max vertices for current iteration to host, indexed by
+        // color as the rows get sorted by color below
+        HIP_CHECK(hipMemcpy(&A.sizes[color1], tmp, sizeof(index_int_t), hipMemcpyDeviceToHost));
 
         kernel_count_color_part1<256><<<256, 256>>>(m, color2, A.perm, tmp);
         kernel_count_color_part2<256><<<1, 256>>>(tmp);
 
         // Copy colored min vertices for current iteration to host
-        HIP_CHECK(hipMemcpy(&A.sizes[A.nblocks + 1], tmp, sizeof(index_int_t), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(&A.sizes[color2], tmp, sizeof(index_int_t), hipMemcpyDeviceToHost));
 
-        // Total number of colored vertices after max
-        colored += A.sizes[A.nblocks];
-        A.offsets[A.nblocks + 1] = colored;
-        ++A.nblocks;
+        // Total number of colored vertices after max and min
+        colored += A.sizes[color1] + A.sizes[color2];
+        A.nblocks += 2;
+    }
 
-        // Total number of colored vertices after min
-        colored += A.sizes[A.nblocks];
-        A.offsets[A.nblocks + 1] = colored;
-        ++A.nblocks;
+    // Offsets of the blocks, in the order of the colors
+    for(int i = 0; i < A.nblocks; ++i)
+    {
+        A.offsets[i + 1] = A.offsets[i] + A.sizes[i];
     }
 
     A.ublocks = A.nblocks - 1;

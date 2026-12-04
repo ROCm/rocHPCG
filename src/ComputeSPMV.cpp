@@ -52,15 +52,19 @@
 #include <hip/hip_runtime.h>
 
 // Blocks of all colors covering the same region of the grid run together,
-// which keeps the gathered vector entries in cache
+// which keeps the gathered vector entries in cache. The last color block also
+// takes the rows left over by the division, so the grid is sized for it.
 #define LAUNCH_SPMV_ELL(kernel, blocksize, width)                                                     \
     {                                                                                                 \
-        dim3 blocks = dim3(A.nblocks, (A.localNumberOfRows - 1) / (A.nblocks * blocksize) + 1);       \
+        index_int_t rows_per_block = A.localNumberOfRows / A.nblocks;                                 \
+        index_int_t last_block     = A.localNumberOfRows - (A.nblocks - 1) * rows_per_block;          \
+                                                                                                      \
+        dim3 blocks = dim3(A.nblocks, (last_block - 1) / blocksize + 1);                              \
         dim3 threads(blocksize);                                                                      \
                                                                                                       \
         kernel<blocksize, width><<<blocks, threads, 0, stream_interior>>>(                            \
             A.localNumberOfRows,                                                                      \
-            A.localNumberOfRows / A.nblocks,                                                          \
+            rows_per_block,                                                                           \
             A.ell_col_ind,                                                                            \
             A.ell_val,                                                                                \
             x.d_values,                                                                               \

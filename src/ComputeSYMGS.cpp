@@ -482,7 +482,7 @@ __global__ void kernel_symgs_halo(index_int_t m,
         idx += m;
     }
 
-    y[perm_idx] = fma(sum, inv_diag[halo_idx], y[perm_idx]);
+    y[perm_idx] = fma(sum, inv_diag[perm_idx], y[perm_idx]);
 }
 
 template <unsigned int BLOCKSIZE>

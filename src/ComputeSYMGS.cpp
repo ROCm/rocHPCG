@@ -862,10 +862,24 @@ __global__ void kernel_backward_sweep_0_branchfree(index_int_t m,
     __builtin_nontemporal_store(sum, x + row);
 }
 
+// Replaces each value by the largest one among the 32 consecutive threads the
+// calling thread is one of. All 32 threads have to call this.
+__device__ void max_of_32_threads(index_int_t& a, index_int_t& b, index_int_t& c)
+{
+    for(int mask = 1; mask < 32; mask *= 2)
+    {
+        a = max(a, __shfl_xor(a, mask, 32));
+        b = max(b, __shfl_xor(b, mask, 32));
+        c = max(c, __shfl_xor(c, mask, 32));
+    }
+}
+
 // Largest extents of the rows of a color:
 // out[0]: number of leading entries the forward sweep visits
 // out[1]: number of entries after the diagonal the backward sweep visits
 // out[2]: position of the diagonal
+// The maxima are taken within the block first, which then updates out once.
+// out has to be zero on entry.
 template <unsigned int BLOCKSIZE, unsigned int WIDTH>
 __launch_bounds__(BLOCKSIZE)
 __global__ void kernel_sweep_lengths(index_int_t m,
@@ -875,37 +889,69 @@ __global__ void kernel_sweep_lengths(index_int_t m,
                                      const index_int_t* __restrict__ diag_idx,
                                      index_int_t* out)
 {
+    static_assert(BLOCKSIZE % 32 == 0 && BLOCKSIZE <= 1024, "unsupported block size");
+
     index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
 
-    if(gid >= block_nrow)
-    {
-        return;
-    }
-
-    index_int_t row  = gid + offset;
-    index_int_t diag = diag_idx[row];
-
+    // Threads past the end of the color take part with zeros
     index_int_t lower = 0;
     index_int_t upper = 0;
+    index_int_t diag  = 0;
 
-    for(index_int_t p = 0; p < WIDTH; ++p)
+    if(gid < block_nrow)
     {
-        index_int_t col = ell_col_ind[(global_int_t)p * m + row];
+        index_int_t row = gid + offset;
 
-        if(p < diag && col >= 0 && col < offset)
-        {
-            lower = p + 1;
-        }
+        diag = diag_idx[row];
 
-        if(p > diag && col >= offset && col < m)
+        for(index_int_t p = 0; p < WIDTH; ++p)
         {
-            upper = p - diag;
+            index_int_t col = ell_col_ind[(global_int_t)p * m + row];
+
+            if(p < diag && col >= 0 && col < offset)
+            {
+                lower = p + 1;
+            }
+
+            if(p > diag && col >= offset && col < m)
+            {
+                upper = p - diag;
+            }
         }
     }
 
-    atomicMax(out + 0, lower);
-    atomicMax(out + 1, upper);
-    atomicMax(out + 2, diag);
+    // One set of maxima per 32 threads
+    __shared__ index_int_t sdata[3 * (BLOCKSIZE / 32)];
+
+    max_of_32_threads(lower, upper, diag);
+
+    if(threadIdx.x % 32 == 0)
+    {
+        sdata[3 * (threadIdx.x / 32) + 0] = lower;
+        sdata[3 * (threadIdx.x / 32) + 1] = upper;
+        sdata[3 * (threadIdx.x / 32) + 2] = diag;
+    }
+
+    __syncthreads();
+
+    // The first 32 threads reduce them
+    if(threadIdx.x < 32)
+    {
+        bool valid = threadIdx.x < BLOCKSIZE / 32;
+
+        lower = valid ? sdata[3 * threadIdx.x + 0] : 0;
+        upper = valid ? sdata[3 * threadIdx.x + 1] : 0;
+        diag  = valid ? sdata[3 * threadIdx.x + 2] : 0;
+
+        max_of_32_threads(lower, upper, diag);
+
+        if(threadIdx.x == 0)
+        {
+            atomicMax(out + 0, lower);
+            atomicMax(out + 1, upper);
+            atomicMax(out + 2, diag);
+        }
+    }
 }
 
 // Permuted indices of the listed rows

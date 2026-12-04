@@ -49,7 +49,10 @@
 #include "ComputeSYMGS.hpp"
 #include "ExchangeHalo.hpp"
 
+#include <algorithm>
+#include <vector>
 #include <hip/hip_runtime.h>
+#include <rocprim/rocprim.hpp>
 
 #define LAUNCH_SYMGS_SWEEP(kernel, blocksize, width)                \
     {                                                               \
@@ -187,6 +190,163 @@ __global__ void kernel_symgs_sweep_branchfree(index_int_t m,
         sum = valid ? prod : sum;
 
         idx += m;
+    }
+
+    __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv_diag + row), y + row);
+}
+
+// kernel_symgs_sweep_branchfree for the listed rows, which are stored a second
+// time as an ELL matrix with m rows
+template <unsigned int BLOCKSIZE, unsigned int WIDTH>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_symgs_sweep_rows_branchfree(index_int_t m,
+                                                   index_int_t n,
+                                                   index_int_t block_nrow,
+                                                   index_int_t offset,
+                                                   const index_int_t* __restrict__ rows,
+                                                   const index_int_t* __restrict__ ell_col_ind,
+                                                   const double* __restrict__ ell_val,
+                                                   const double* __restrict__ inv_diag,
+                                                   const double* __restrict__ x,
+                                                   double* __restrict__ y)
+{
+    index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
+
+    if(gid >= block_nrow)
+    {
+        return;
+    }
+
+    global_int_t idx = gid + offset;
+    index_int_t row = rows[idx];
+
+    double sum = x[row];
+
+#pragma unroll
+    for(index_int_t p = 0; p < WIDTH; ++p)
+    {
+        index_int_t col = ell_col_ind[idx];
+        double val = ell_val[idx];
+        bool valid = col >= 0 && col < n && col != row;
+
+        double prod = fma(-val, y[valid ? col : row], sum);
+        sum = valid ? prod : sum;
+
+        idx += m;
+    }
+
+    y[row] = sum * inv_diag[row];
+}
+
+// Forward sweep of a color: all rows visit their first WIDTH - 1 - LEN entries
+// as far as the diagonal, store the sum reached there for
+// kernel_symgs_backward_sweep_branchfree and visit the LEN entries after the
+// diagonal. Rows with halo columns need all of their entries and are swept
+// again by kernel_symgs_sweep_rows_branchfree
+template <unsigned int BLOCKSIZE, int WIDTH, int LEN>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_symgs_forward_sweep_branchfree(index_int_t m,
+                                                      index_int_t block_nrow,
+                                                      index_int_t offset,
+                                                      const index_int_t* __restrict__ ell_col_ind,
+                                                      const double* __restrict__ ell_val,
+                                                      const index_int_t* __restrict__ diag_idx,
+                                                      const double* __restrict__ inv_diag,
+                                                      const double* __restrict__ x,
+                                                      double* __restrict__ y,
+                                                      double* __restrict__ lower_sum)
+{
+    index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
+
+    if(gid >= block_nrow)
+    {
+        return;
+    }
+
+    index_int_t row  = gid + offset;
+    index_int_t diag = __builtin_nontemporal_load(diag_idx + row);
+
+    global_int_t idx = row;
+
+    double sum = __builtin_nontemporal_load(x + row);
+
+#pragma unroll
+    for(index_int_t p = 0; p < WIDTH - 1 - LEN; ++p)
+    {
+        index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+        double val = __builtin_nontemporal_load(ell_val + idx);
+
+        bool valid = p < diag;
+
+        double prod = fma(-val, y[valid ? col : row], sum);
+        sum = valid ? prod : sum;
+
+        idx += m;
+    }
+
+    __builtin_nontemporal_store(sum, lower_sum + row);
+
+    idx = (global_int_t)diag * m + row;
+
+#pragma unroll
+    for(index_int_t p = 0; p < LEN; ++p)
+    {
+        idx += m;
+
+        index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+        double val = __builtin_nontemporal_load(ell_val + idx);
+
+        bool valid = col >= 0;
+
+        double prod = fma(-val, y[valid ? col : row], sum);
+        sum = valid ? prod : sum;
+    }
+
+    __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv_diag + row), y + row);
+}
+
+// Backward sweep of a color: continues from the sums stored by
+// kernel_symgs_forward_sweep_branchfree, all rows visit the LEN entries after
+// their diagonal. Rows with halo columns are swept again by
+// kernel_symgs_sweep_rows_branchfree
+template <unsigned int BLOCKSIZE, int LEN>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_symgs_backward_sweep_branchfree(index_int_t m,
+                                                       index_int_t block_nrow,
+                                                       index_int_t offset,
+                                                       const index_int_t* __restrict__ ell_col_ind,
+                                                       const double* __restrict__ ell_val,
+                                                       const index_int_t* __restrict__ diag_idx,
+                                                       const double* __restrict__ inv_diag,
+                                                       const double* __restrict__ lower_sum,
+                                                       double* __restrict__ y)
+{
+    index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
+
+    if(gid >= block_nrow)
+    {
+        return;
+    }
+
+    index_int_t row  = gid + offset;
+    index_int_t diag = __builtin_nontemporal_load(diag_idx + row);
+
+    global_int_t idx = (global_int_t)diag * m + row;
+
+    double sum = __builtin_nontemporal_load(lower_sum + row);
+
+#pragma unroll
+    for(index_int_t p = 0; p < LEN; ++p)
+    {
+        idx += m;
+
+        index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+        double val = __builtin_nontemporal_load(ell_val + idx);
+
+        bool valid = col >= 0;
+
+        double prod = fma(-val, y[valid ? col : row], sum);
+        sum = valid ? prod : sum;
     }
 
     __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv_diag + row), y + row);
@@ -748,9 +908,122 @@ __global__ void kernel_sweep_lengths(index_int_t m,
     atomicMax(out + 2, diag);
 }
 
+// Permuted indices of the listed rows
+template <unsigned int BLOCKSIZE>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_permuted_rows(index_int_t nrow,
+                                     const index_int_t* __restrict__ rows,
+                                     const index_int_t* __restrict__ perm,
+                                     index_int_t* __restrict__ out)
+{
+    index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
+
+    if(gid >= nrow)
+    {
+        return;
+    }
+
+    out[gid] = perm[rows[gid]];
+}
+
+// Copies the listed rows into an ELL matrix with nrow rows
+template <unsigned int BLOCKSIZE, unsigned int WIDTH>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_copy_rows(index_int_t m,
+                                 index_int_t nrow,
+                                 const index_int_t* __restrict__ rows,
+                                 const index_int_t* __restrict__ ell_col_ind,
+                                 const double* __restrict__ ell_val,
+                                 index_int_t* __restrict__ out_col_ind,
+                                 double* __restrict__ out_val)
+{
+    index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
+
+    if(gid >= nrow)
+    {
+        return;
+    }
+
+    global_int_t in  = rows[gid];
+    global_int_t out = gid;
+
+    for(index_int_t p = 0; p < WIDTH; ++p)
+    {
+        out_col_ind[out] = ell_col_ind[in];
+        out_val[out] = ell_val[in];
+
+        in += m;
+        out += nrow;
+    }
+}
+
+#ifndef HPCG_NO_MPI
+// Stores the rows with halo columns a second time, ordered by color, for the
+// sweeps of ComputeSYMGS that continue from A.lower_sum. Those visit a fixed
+// part of each row, rows with halo columns need all of their entries.
+static void CopyHaloSweepRows(SparseMatrix& A)
+{
+    index_int_t nrow = A.halo_rows;
+    index_int_t* unsorted;
+
+    HIP_CHECK(deviceMalloc((void**)&A.halo_sweep_rows, sizeof(index_int_t) * nrow));
+    HIP_CHECK(deviceMalloc((void**)&unsorted, sizeof(index_int_t) * nrow));
+
+    kernel_permuted_rows<1024><<<(nrow - 1) / 1024 + 1, 1024>>>(nrow, A.halo_row_ind, A.perm, unsorted);
+
+    // Ascending order groups the rows by color
+    size_t rocprim_size;
+    void* rocprim_buffer = NULL;
+
+    HIP_CHECK(rocprim::radix_sort_keys(rocprim_buffer, rocprim_size, unsorted, A.halo_sweep_rows, nrow));
+    HIP_CHECK(deviceMalloc(&rocprim_buffer, rocprim_size));
+    HIP_CHECK(rocprim::radix_sort_keys(rocprim_buffer, rocprim_size, unsorted, A.halo_sweep_rows, nrow));
+    HIP_CHECK(deviceFree(rocprim_buffer));
+    HIP_CHECK(deviceFree(unsorted));
+
+    std::vector<index_int_t> rows(nrow);
+
+    HIP_CHECK(hipMemcpy(rows.data(), A.halo_sweep_rows, sizeof(index_int_t) * nrow, hipMemcpyDeviceToHost));
+
+    A.halo_sweep_ptr = new index_int_t[A.nblocks + 1];
+
+    for(int i = 0; i < A.nblocks; ++i)
+    {
+        A.halo_sweep_ptr[i] = std::lower_bound(rows.begin(), rows.end(), A.offsets[i]) - rows.begin();
+    }
+
+    A.halo_sweep_ptr[A.nblocks] = nrow;
+
+    HIP_CHECK(deviceMalloc((void**)&A.halo_sweep_col_ind, sizeof(index_int_t) * A.ell_width * nrow));
+    HIP_CHECK(deviceMalloc((void**)&A.halo_sweep_val, sizeof(double) * A.ell_width * nrow));
+
+    kernel_copy_rows<256, 27><<<(nrow - 1) / 256 + 1, 256>>>(
+        A.localNumberOfRows,
+        nrow,
+        A.halo_sweep_rows,
+        A.ell_col_ind,
+        A.ell_val,
+        A.halo_sweep_col_ind,
+        A.halo_sweep_val);
+}
+#endif
+
+// Whether the backward sweep of color i can continue from the row sums of its
+// forward sweep
+static bool can_resume_lower_sum(int i, const SparseMatrix& A)
+{
+    // A parallel run sweeps color 0 with kernel_symgs_interior
+    if(i == 0 && A.geom->size > 1)
+    {
+        return false;
+    }
+
+    return i <= A.ublocks && A.upper_len[i] > 0 && A.sizes[i] >= SYMGS_SMALL_COLOR;
+}
+
 void ExtractSweepLengths(SparseMatrix& A)
 {
-    if(!BranchFreeRows() || A.ell_width != 27)
+    if(A.ell_width != 27)
     {
         return;
     }
@@ -786,6 +1059,127 @@ void ExtractSweepLengths(SparseMatrix& A)
 
         A.upper_len[i] = inside ? lengths[3 * i + 1] : -1;
     }
+
+    // The storage below is only needed if a color continues from the sums
+    bool resume = false;
+
+    for(int i = 0; i < A.nblocks; ++i)
+    {
+        resume = resume || can_resume_lower_sum(i, A);
+    }
+
+    if(!resume)
+    {
+        return;
+    }
+
+    // Row sums of the forward sweep of ComputeSYMGS, where its backward sweep
+    // continues
+    HIP_CHECK(deviceMalloc((void**)&A.lower_sum, sizeof(double) * A.localNumberOfRows));
+
+#ifndef HPCG_NO_MPI
+    if(A.halo_rows > 0)
+    {
+        CopyHaloSweepRows(A);
+    }
+#endif
+}
+
+// Row lengths the branch-free sweeps are compiled for
+#define SYMGS_SWEEP_LENGTHS(X)                                              \
+    X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13)    \
+    X(14) X(15) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) \
+    X(26)
+
+// Whether the backward sweep of color i continues from A.lower_sum
+static bool resumes_lower_sum(int i, const SparseMatrix& A)
+{
+    return A.lower_sum != NULL && can_resume_lower_sum(i, A);
+}
+
+// Sweeps the rows of color i with halo columns
+static void launch_symgs_halo_rows_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)
+{
+#ifndef HPCG_NO_MPI
+    if(A.halo_sweep_ptr == NULL)
+    {
+        return;
+    }
+
+    index_int_t nrow = A.halo_sweep_ptr[i + 1] - A.halo_sweep_ptr[i];
+
+    if(nrow > 0)
+    {
+        kernel_symgs_sweep_rows_branchfree<256, 27><<<(nrow - 1) / 256 + 1, 256, 0, stream_interior>>>(
+            A.halo_sweep_ptr[A.nblocks],
+            A.localNumberOfColumns,
+            nrow,
+            A.halo_sweep_ptr[i],
+            A.halo_sweep_rows,
+            A.halo_sweep_col_ind,
+            A.halo_sweep_val,
+            A.inv_diag,
+            r.d_values,
+            x.d_values);
+    }
+#endif
+}
+
+// Launches the forward sweep of color i that fills A.lower_sum
+static void launch_symgs_forward_sweep_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)
+{
+    dim3 blocks((A.sizes[i] - 1) / 1024 + 1);
+    dim3 threads(1024);
+
+    switch(A.upper_len[i])
+    {
+#define SYMGS_SWEEP_CASE(LEN)                                                                          \
+    case LEN:                                                                                          \
+        kernel_symgs_forward_sweep_branchfree<1024, 27, LEN><<<blocks, threads, 0, stream_interior>>>( \
+            A.localNumberOfRows,                                                                       \
+            A.sizes[i],                                                                                \
+            A.offsets[i],                                                                              \
+            A.ell_col_ind,                                                                             \
+            A.ell_val,                                                                                 \
+            A.diag_idx,                                                                                \
+            A.inv_diag,                                                                                \
+            r.d_values,                                                                                \
+            x.d_values,                                                                                \
+            A.lower_sum);                                                                              \
+        break;
+        SYMGS_SWEEP_LENGTHS(SYMGS_SWEEP_CASE)
+#undef SYMGS_SWEEP_CASE
+    }
+
+    launch_symgs_halo_rows_branchfree(i, A, r, x);
+}
+
+// Launches the backward sweep of color i that continues from A.lower_sum
+static void launch_symgs_backward_sweep_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)
+{
+    dim3 blocks((A.sizes[i] - 1) / 1024 + 1);
+    dim3 threads(1024);
+
+    switch(A.upper_len[i])
+    {
+#define SYMGS_SWEEP_CASE(LEN)                                                                       \
+    case LEN:                                                                                       \
+        kernel_symgs_backward_sweep_branchfree<1024, LEN><<<blocks, threads, 0, stream_interior>>>( \
+            A.localNumberOfRows,                                                                    \
+            A.sizes[i],                                                                             \
+            A.offsets[i],                                                                           \
+            A.ell_col_ind,                                                                          \
+            A.ell_val,                                                                              \
+            A.diag_idx,                                                                             \
+            A.inv_diag,                                                                             \
+            A.lower_sum,                                                                            \
+            x.d_values);                                                                            \
+        break;
+        SYMGS_SWEEP_LENGTHS(SYMGS_SWEEP_CASE)
+#undef SYMGS_SWEEP_CASE
+    }
+
+    launch_symgs_halo_rows_branchfree(i, A, r, x);
 }
 
 /*!
@@ -841,9 +1235,10 @@ int ComputeSYMGS(const SparseMatrix& A, const Vector& r, Vector& x)
     {
         if(A.ell_width == 27)
         {
-            if(A.sizes[i] < SYMGS_SMALL_COLOR) LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep_branchfree, 256, 27)
-            else if(BranchFreeRows())          LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep_branchfree, 1024, 27)
-            else                               LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep, 1024, 27)
+            if(resumes_lower_sum(i, A))             launch_symgs_forward_sweep_branchfree(i, A, r, x);
+            else if(A.sizes[i] < SYMGS_SMALL_COLOR) LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep_branchfree, 256, 27)
+            else if(BranchFreeRows())               LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep_branchfree, 1024, 27)
+            else                                    LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep, 1024, 27)
         }
     }
 
@@ -852,20 +1247,15 @@ int ComputeSYMGS(const SparseMatrix& A, const Vector& r, Vector& x)
     {
         if(A.ell_width == 27)
         {
-            if(A.sizes[i] < SYMGS_SMALL_COLOR) LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep_branchfree, 256, 27)
-            else if(BranchFreeRows())          LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep_branchfree, 1024, 27)
-            else                               LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep, 1024, 27)
+            if(resumes_lower_sum(i, A))             launch_symgs_backward_sweep_branchfree(i, A, r, x);
+            else if(A.sizes[i] < SYMGS_SMALL_COLOR) LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep_branchfree, 256, 27)
+            else if(BranchFreeRows())               LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep_branchfree, 1024, 27)
+            else                                    LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep, 1024, 27)
         }
     }
 
     return 0;
 }
-
-// Row lengths the branch-free sweeps with zero initial guess are compiled for
-#define SYMGS_SWEEP_LENGTHS(X)                                              \
-    X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13)    \
-    X(14) X(15) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) \
-    X(26)
 
 // Launches the branch-free forward sweep of color i, if there is one
 static bool launch_fwd_sweep_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)

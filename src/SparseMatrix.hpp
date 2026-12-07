@@ -126,6 +126,10 @@ struct SparseMatrix_STRUCT {
   index_int_t halo_rows;
   index_int_t* halo_col_ind;
   double* halo_val;
+  index_int_t* halo_sweep_rows; //!< Permuted rows with halo columns, sorted
+  index_int_t* halo_sweep_ptr; //!< First row of each color in halo_sweep_rows
+  index_int_t* halo_sweep_col_ind; //!< ELL column indices of the rows in halo_sweep_rows
+  double* halo_sweep_val; //!< ELL values of the rows in halo_sweep_rows
 #endif
 
   index_int_t* halo_row_ind;
@@ -153,6 +157,9 @@ struct SparseMatrix_STRUCT {
   index_int_t* sizes; //!< Number of rows of independent sets
   index_int_t* offsets; //!< Pointer to the first row of each independent set
   index_int_t* perm; //!< Permutation obtained by independent set
+  index_int_t* lower_len; //!< Row entries visited by the branch-free forward sweep
+  index_int_t* upper_len; //!< Row entries visited by the branch-free backward sweep
+  double* lower_sum; //!< Row sums of the forward sweep at the diagonal
 };
 typedef struct SparseMatrix_STRUCT SparseMatrix;
 
@@ -202,6 +209,10 @@ inline void InitializeSparseMatrix(SparseMatrix & A, Geometry * geom) {
   A.halo_row_ind = NULL;
   A.halo_col_ind = NULL;
   A.halo_val = NULL;
+  A.halo_sweep_rows = NULL;
+  A.halo_sweep_ptr = NULL;
+  A.halo_sweep_col_ind = NULL;
+  A.halo_sweep_val = NULL;
 #endif
   A.mgData = 0; // Fine-to-coarse grid transfer initially not defined.
   A.Ac =0;
@@ -217,6 +228,9 @@ inline void InitializeSparseMatrix(SparseMatrix & A, Geometry * geom) {
   A.sizes = NULL;
   A.offsets = NULL;
   A.perm = NULL;
+  A.lower_len = NULL;
+  A.upper_len = NULL;
+  A.lower_sum = NULL;
 
   return;
 }
@@ -310,6 +324,10 @@ inline void DeleteMatrix(SparseMatrix & A) {
   if(A.halo_row_ind) HIP_CHECK(deviceFree(A.halo_row_ind));
   if(A.halo_col_ind) HIP_CHECK(deviceFree(A.halo_col_ind));
   if(A.halo_val) HIP_CHECK(deviceFree(A.halo_val));
+  if(A.halo_sweep_rows) HIP_CHECK(deviceFree(A.halo_sweep_rows));
+  if(A.halo_sweep_col_ind) HIP_CHECK(deviceFree(A.halo_sweep_col_ind));
+  if(A.halo_sweep_val) HIP_CHECK(deviceFree(A.halo_sweep_val));
+  delete[] A.halo_sweep_ptr;
 #endif
 
   if (A.geom!=0) { DeleteGeometry(*A.geom); delete A.geom; A.geom = 0;}
@@ -322,9 +340,12 @@ inline void DeleteMatrix(SparseMatrix & A) {
   HIP_CHECK(deviceFree(A.inv_diag));
   HIP_CHECK(deviceFree(A.perm));
   HIP_CHECK(deviceFree(A.d_localToGlobalMap));
+  if(A.lower_sum) HIP_CHECK(deviceFree(A.lower_sum));
 
   delete[] A.sizes;
   delete[] A.offsets;
+  delete[] A.lower_len;
+  delete[] A.upper_len;
 
   return;
 }

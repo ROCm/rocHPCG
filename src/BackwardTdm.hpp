@@ -298,6 +298,9 @@ static bool launch_fixed(int i, const SparseMatrix& A, Vector& x, const signed c
         A.localNumberOfRows, A.sizes[i], A.offsets[i], A.first_changed, tags, A.diag_idx,
         A.ell_col_ind, A.ell_val, A.inv_diag, A.lower_sum, x.d_values);
     HIP_CHECK(hipGetLastError());
+#ifdef GOOGLE_TEST
+    ++A.backward_tiles->launches;
+#endif
     return true;
 }
 

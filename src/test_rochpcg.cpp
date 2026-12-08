@@ -218,13 +218,20 @@ TEST(Memory, BackwardTileTagBound)
     EXPECT_LE(MaxBackwardTileBytes(rows), (1u << 21) + MAX_COLORS);
 }
 
-TEST(SYMGS, MixedUniformAndTailTiles)
+static void test_symgs_backward_tiles(bool reuse_panels)
 {
-    // Three independent colors. Each group has one lower row, 25 middle rows
-    // and 10 upper rows. The middle color is large enough for the production
-    // backward dispatch (200025 rows), with an 89-row final tile.
-    constexpr int groups = 8001, middle = groups, upper = middle + 25 * groups;
-    constexpr int first_changed = upper + 8 * groups, m = upper + 10 * groups, width = 27;
+    // Both cases have over 200,000 rows in the color under test and a partial
+    // final tile. The 10/8 case adds a lower color to mix diagonal positions;
+    // the 26/18 case starts at diagonal slot zero and reuses both LDS buffers.
+    constexpr int width = 27;
+    const int groups = reuse_panels ? 7693 : 8001;
+    const int rows_per_group = reuse_panels ? 26 : 25;
+    const int upper_neighbors = reuse_panels ? 26 : 10;
+    const int kept_neighbors = reuse_panels ? 18 : 8;
+    const int middle = reuse_panels ? 0 : groups;
+    const int upper = middle + rows_per_group * groups;
+    const int first_changed = upper + kept_neighbors * groups;
+    const int m = upper + upper_neighbors * groups;
     std::vector<index_int_t> cols(m * width, -1), nnz(m, 0);
     std::vector<double> vals(cols.size(), 0.0), rhs(m), expected(m), actual(m);
     auto append = [&](int row, int col, double value) {
@@ -244,21 +251,22 @@ TEST(SYMGS, MixedUniformAndTailTiles)
         if(row < middle)
         {
             // One missing lower edge mixes the diagonal slots of the first middle tile.
-            for(int j = 0; j < 25; ++j)
-                if(row != 0 || j != 0) edge(row, middle + 25 * row + j);
+            for(int j = 0; j < rows_per_group; ++j)
+                if(row != 0 || j != 0) edge(row, middle + rows_per_group * row + j);
         }
         else if(row < upper)
         {
-            // Eight upper neighbors precede the prolongation, two can change.
-            // Occasionally omit the first neighbor to exercise rows that cannot
-            // reuse their eight-entry prefix. Slots remain in column order.
-            for(int j = 0; j < 10; ++j)
-                if(j != 0 || row % 31 != 0) edge(row, upper + j * groups + (row - middle) / 25);
+            // Store upper neighbors in order, with the kept prefix before
+            // first_changed. In the mixed case, some rows cannot keep a sum.
+            for(int j = 0; j < upper_neighbors; ++j)
+                if(reuse_panels || j != 0 || row % 31 != 0)
+                    edge(row, upper + j * groups + (row - middle) / rows_per_group);
         }
     }
 
     // Use the ordinary HPCG runtime for the setup workspace and memory pool.
-    char name[] = "rochpcg-test", dim[] = "64", dev[32];
+    char name[] = "rochpcg-test", small_dim[] = "64", large_dim[] = "80", dev[32];
+    char* dim = reuse_panels ? large_dim : small_dim;
     std::snprintf(dev, sizeof(dev), "--dev=%d", device_id);
     char* args[] = {name, dim, dim, dim, dev, nullptr};
     char** argv = args;
@@ -271,10 +279,12 @@ TEST(SYMGS, MixedUniformAndTailTiles)
     A.geom->size = 1; // Each MPI rank tests an independent local matrix.
     A.localNumberOfRows = A.localNumberOfColumns = m;
     A.ell_width = width;
-    A.nblocks = 3;
-    A.ublocks = 1;
-    A.sizes = new index_int_t[3]{middle, upper - middle, m - upper};
-    A.offsets = new index_int_t[4]{0, middle, upper, m};
+    A.nblocks = reuse_panels ? 2 : 3;
+    A.ublocks = A.nblocks - 2;
+    A.sizes = reuse_panels ? new index_int_t[2]{upper, m - upper}
+                          : new index_int_t[3]{middle, upper - middle, m - upper};
+    A.offsets = reuse_panels ? new index_int_t[3]{0, upper, m}
+                            : new index_int_t[4]{0, middle, upper, m};
     A.ell_col_ind = device_copy(cols);
     A.ell_val = device_copy(vals);
     std::vector<index_int_t> identity(m);
@@ -296,9 +306,30 @@ TEST(SYMGS, MixedUniformAndTailTiles)
 #ifdef HPCG_MEMMGMT
     expect_plan = expect_plan && allocator.HasBackwardTileBudget();
 #endif
-    EXPECT_EQ(A.backward_tiles != nullptr, expect_plan);
+    EXPECT_EQ(A.backward_tiles != nullptr, reuse_panels || expect_plan);
+    EXPECT_EQ(A.upper_len[A.ublocks], upper_neighbors);
     if(BranchFreeRows())
-        EXPECT_EQ(A.upper_keep ? A.upper_keep[1] : 0, 8);
+        EXPECT_EQ(A.upper_keep ? A.upper_keep[A.ublocks] : 0, kept_neighbors);
+    if(reuse_panels)
+    {
+        EXPECT_EQ(A.first_changed, first_changed);
+        if(A.backward_tiles)
+        {
+            const int start = A.backward_tiles->start[0];
+            EXPECT_GE(start, 0);
+            if(start >= 0)
+            {
+                signed char tag = -1;
+                HIP_CHECK(hipMemcpy(&tag, A.backward_tiles->diag + start, sizeof(tag), hipMemcpyDeviceToHost));
+                EXPECT_EQ(tag, 0); // A negative tag would take the per-row direct-load path.
+            }
+        }
+    }
+
+    auto check_tdm_launches = [&](unsigned int count) {
+        if(reuse_panels && A.backward_tiles)
+            EXPECT_EQ(A.backward_tiles->launches, count);
+    };
 
     Vector r{}, x{};
     r.localLength = m;
@@ -330,6 +361,7 @@ TEST(SYMGS, MixedUniformAndTailTiles)
         HIPZeroVector(x);
         std::fill(expected.begin(), expected.end(), 0.0);
         EXPECT_EQ(ComputeSYMGSZeroGuess(A, r, x, keep), 0);
+        check_tdm_launches(keep ? 2u : 1u);
         compare_sweep();
         if(keep)
         {
@@ -343,6 +375,7 @@ TEST(SYMGS, MixedUniformAndTailTiles)
             HIP_CHECK(hipMemcpy(x.d_values + first_changed, actual.data() + first_changed,
                                 (m - first_changed) * sizeof(double), hipMemcpyHostToDevice));
             EXPECT_EQ(ComputeSYMGS(A, r, x, true), 0);
+            check_tdm_launches(3u);
             compare_sweep();
         }
     }
@@ -353,6 +386,19 @@ TEST(SYMGS, MixedUniformAndTailTiles)
     A.mgData = nullptr; // The injection description above is borrowed.
     DeleteMatrix(A);
     HPCG_Finalize();
+}
+
+TEST(SYMGS, MixedUniformAndTailTiles)
+{
+    test_symgs_backward_tiles(false);
+}
+
+TEST(SYMGS, BackwardTdmReusesPanels)
+{
+    if(MaxBackwardTileBytes(200000) == 0)
+        GTEST_SKIP() << "Requires gfx1250 smoother TDM support";
+
+    test_symgs_backward_tiles(true);
 }
 
 TEST_P(parameterized_rochpcg, rochpcg)

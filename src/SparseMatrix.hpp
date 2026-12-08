@@ -76,6 +76,9 @@ using GlobalToLocalMap = std::unordered_map< global_int_t, index_int_t >;
 struct BackwardTilePlan {
   signed char* diag;       // device: common diagonal slot, -1 for a mixed tile
   std::vector<int> start;  // host: first tag per color, -1 to use the stock launcher
+#ifdef GOOGLE_TEST
+  unsigned int launches = 0; // Lets tests distinguish TDM dispatch from the stock launcher.
+#endif
 };
 
 struct SparseMatrix_STRUCT {

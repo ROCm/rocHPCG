@@ -65,8 +65,9 @@ the problem but not the backward tile tags, only the backward sweep falls back
 to direct loads. Vector gathers and MPI halo updates are unchanged. No
 environment variables or runtime flags are needed.
 Other GPUs and compilers without the required HIP support use direct loads.
-For a direct-load comparison on MI455X, build with `-DOPT_TDM_SYMGS=OFF` (smoothers)
-or `-DOPT_TDM_SPMV=OFF` (SpMV); the two CMake options are independent.
+For a direct-load comparison on MI455X, invoke CMake directly with
+`-DOPT_TDM_SYMGS=OFF` (smoothers) or `-DOPT_TDM_SPMV=OFF` (SpMV).
+The two options are independent.
 
 ## Running rocHPCG benchmark application
 You can run the rocHPCG benchmark application by either using command line parameters or the `hpcg.dat` input file

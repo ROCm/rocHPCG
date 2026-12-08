@@ -1,4 +1,4 @@
-# Modifications (c) 2019-2023 Advanced Micro Devices, Inc.
+# Modifications (c) 2019-2026 Advanced Micro Devices, Inc.
 #
 # Redistribution and use in source and binary forms, with or without modification,
 # are permitted provided that the following conditions are met:
@@ -93,6 +93,14 @@ option(OPT_ROCTX "Enable rocTX markers" OFF)
 # Dependencies
 include(cmake/Dependencies.cmake)
 
+# Honor CMake HIP target lists that include gfx1250 before the HIP package
+# can cache the host's GPU targets. Keep explicit and legacy overrides.
+set(tdm_arch_regex "gfx1250(-strict)?|gfx12-5-generic")
+if(NOT DEFINED GPU_TARGETS AND NOT DEFINED AMDGPU_TARGETS
+   AND CMAKE_HIP_ARCHITECTURES MATCHES "(^|;)(${tdm_arch_regex})(:|;|$)")
+  set(GPU_TARGETS "${CMAKE_HIP_ARCHITECTURES}" CACHE STRING "GPU architectures to build for")
+endif()
+
 # Find HIP package
 find_package(hip REQUIRED CONFIG)
 find_package(rocprim REQUIRED)
@@ -114,13 +122,6 @@ endif()
 if (hip_VERSION VERSION_GREATER_EQUAL "6.5")
   set(AMDGPU_TARGETS "${AMDGPU_TARGETS};gfx950;gfx1100")
 endif()
-# Include an MI455X detected by CMake without asking older compilers to
-# build a target they do not recognize.
-foreach(arch IN LISTS CMAKE_HIP_ARCHITECTURES)
-  if(arch MATCHES "^gfx1250(-strict)?(:|$)")
-    list(APPEND AMDGPU_TARGETS "${arch}")
-  endif()
-endforeach()
 # Don't force, as users should be able to override GPU_TARGETS at the command line if desired
 set(GPU_TARGETS "${AMDGPU_TARGETS}" CACHE STRING "GPU architectures to build for")
 

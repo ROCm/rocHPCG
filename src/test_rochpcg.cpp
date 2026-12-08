@@ -1,5 +1,5 @@
 /* ************************************************************************
- * Copyright (c) 2019-2021 Advanced Micro Devices, Inc.
+ * Copyright (c) 2019-2026 Advanced Micro Devices, Inc.
  *
  * Redistribution and use in source and binary forms, with or without modification,
  * are permitted provided that the following conditions are met:
@@ -124,9 +124,10 @@ TEST(SpMV, InteriorColorTails)
 {
     // Exercise a one-row tile, full tiles, and short tails in differently
     // sized colors. Nonuniform data exposes mistakes in either panel pitch.
+    // The last case also needs a second 1024-thread direct-load block.
     const hipStream_t saved_stream = stream_interior;
     stream_interior = nullptr;
-    for(int m : {1, 3 * 127 + 2, 3 * 128, 3 * 128 + 1, 3 * 129 + 2})
+    for(int m : {1, 3 * 127 + 2, 3 * 128, 3 * 128 + 1, 3 * 129 + 2, 3 * 1023 + 2})
     {
         SCOPED_TRACE(m);
         Geometry geom{};

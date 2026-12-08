@@ -776,6 +776,7 @@ __global__ void kernel_forward_sweep_0_branchfree(index_int_t m,
                                                   const index_int_t* __restrict__ ell_col_ind,
                                                   const double* __restrict__ ell_val,
                                                   const index_int_t* __restrict__ diag_idx,
+                                                  const double* __restrict__ inv_diag,
                                                   const double* __restrict__ x,
                                                   double* __restrict__ y)
 {
@@ -791,8 +792,7 @@ __global__ void kernel_forward_sweep_0_branchfree(index_int_t m,
 
     global_int_t idx = row;
 
-    double sum      = __builtin_nontemporal_load(x + row);
-    double diag_val = __builtin_nontemporal_load(ell_val + (global_int_t)diag * m + row);
+    double sum = __builtin_nontemporal_load(x + row);
 
 #pragma unroll
     for(index_int_t p = 0; p < LEN; ++p)
@@ -809,9 +809,7 @@ __global__ void kernel_forward_sweep_0_branchfree(index_int_t m,
         idx += m;
     }
 
-    sum *= __drcp_rn(diag_val);
-
-    __builtin_nontemporal_store(sum, y + row);
+    __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv_diag + row), y + row);
 }
 
 // Branch-free variant of kernel_backward_sweep_0, all rows visit the LEN
@@ -824,6 +822,7 @@ __global__ void kernel_backward_sweep_0_branchfree(index_int_t m,
                                                    const index_int_t* __restrict__ ell_col_ind,
                                                    const double* __restrict__ ell_val,
                                                    const index_int_t* __restrict__ diag_idx,
+                                                   const double* __restrict__ inv_diag,
                                                    double* __restrict__ x)
 {
     index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
@@ -857,9 +856,7 @@ __global__ void kernel_backward_sweep_0_branchfree(index_int_t m,
         sum = valid ? prod : sum;
     }
 
-    sum *= __drcp_rn(diag_val);
-
-    __builtin_nontemporal_store(sum, x + row);
+    __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv_diag + row), x + row);
 }
 
 // Replaces each value by the largest one among the 32 consecutive threads the
@@ -1320,6 +1317,7 @@ static bool launch_fwd_sweep_branchfree(int i, const SparseMatrix& A, const Vect
             A.ell_col_ind,                                                                      \
             A.ell_val,                                                                          \
             A.diag_idx,                                                                         \
+            A.inv_diag,                                                                         \
             r.d_values,                                                                         \
             x.d_values);                                                                        \
         return true;
@@ -1347,6 +1345,7 @@ static bool launch_back_sweep_branchfree(int i, const SparseMatrix& A, Vector& x
             A.ell_col_ind,                                                                      \
             A.ell_val,                                                                          \
             A.diag_idx,                                                                         \
+            A.inv_diag,                                                                         \
             x.d_values);                                                                        \
         return true;
         SYMGS_SWEEP_LENGTHS(SYMGS_SWEEP_CASE)

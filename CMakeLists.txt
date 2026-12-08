@@ -84,6 +84,7 @@ option(BUILD_TEST "Build rocHPCG single-node test" OFF)
 # Optimization options
 option(OPT_MEMMGMT "Build with memory management module" ON)
 option(OPT_DEFRAG "Build with memory management defragmentation" ON)
+option(OPT_TDM_SPMV "Use tensor DMA for interior SpMV on supported gfx1250 builds" ON)
 option(GPU_AWARE_MPI "Enable use of GPU-Aware MPI functionality" OFF)
 
 # roctx Markers
@@ -113,6 +114,13 @@ endif()
 if (hip_VERSION VERSION_GREATER_EQUAL "6.5")
   set(AMDGPU_TARGETS "${AMDGPU_TARGETS};gfx950;gfx1100")
 endif()
+# Include an MI455X detected by CMake without asking older compilers to
+# build a target they do not recognize.
+foreach(arch IN LISTS CMAKE_HIP_ARCHITECTURES)
+  if(arch MATCHES "^gfx1250(-strict)?(:|$)")
+    list(APPEND AMDGPU_TARGETS "${arch}")
+  endif()
+endforeach()
 # Don't force, as users should be able to override GPU_TARGETS at the command line if desired
 set(GPU_TARGETS "${AMDGPU_TARGETS}" CACHE STRING "GPU architectures to build for")
 

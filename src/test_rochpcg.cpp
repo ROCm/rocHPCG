@@ -33,6 +33,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <cmath>
 #include <vector>
 #include <hip/hip_runtime_api.h>
 
@@ -51,6 +52,7 @@
 #include "SetupHalo.hpp"
 #include "CheckProblem.hpp"
 #include "CGData.hpp"
+#include "ComputeSPMV.hpp"
 #include "ComputeSPMV_ref.hpp"
 #include "ComputeMG_ref.hpp"
 #include "CG_ref.hpp"
@@ -116,6 +118,68 @@ void check_niter(int size, const local_int_t* dim, int niters)
     else if(size == 2 && dim[0] == 288 && dim[1] == 288 && dim[2] == 288) { EXPECT_LE(niters, 51); }
     else if(size == 4 && dim[0] == 288 && dim[1] == 288 && dim[2] == 288) { EXPECT_LE(niters, 51); }
     else                                                                  { EXPECT_LE(niters, 50); }
+}
+
+TEST(SpMV, InteriorColorTails)
+{
+    // Exercise a one-row tile, full tiles, and short tails in differently
+    // sized colors. Nonuniform data exposes mistakes in either panel pitch.
+    const hipStream_t saved_stream = stream_interior;
+    stream_interior = nullptr;
+    for(int m : {1, 3 * 127 + 2, 3 * 128, 3 * 128 + 1, 3 * 129 + 2})
+    {
+        SCOPED_TRACE(m);
+        Geometry geom{};
+        geom.size = 1;
+        MGData mg{};
+        SparseMatrix A{};
+        A.geom = &geom;
+        A.mgData = &mg;
+        A.nblocks = 3;
+        A.ell_width = 27;
+        A.localNumberOfRows = m;
+        A.localNumberOfColumns = m + 1;
+        Vector x{}, y{};
+        x.localLength = m + 1;
+        y.localLength = m;
+
+        std::vector<index_int_t> cols(m * 27);
+        std::vector<double> vals(cols.size()), input(m + 1);
+        std::vector<double> output(m + 2, -1234567.0), expected = output;
+        for(int i = 0; i <= m; ++i) input[i] = (i % 37 - 18) / 7.0;
+        for(int row = 0; row < m; ++row)
+        {
+            double sum = 0.0;
+            for(int s = 0; s < 27; ++s)
+            {
+                const int i = s * m + row;
+                const int c = i % 11 == 0 ? -1 : i % 13 == 0 ? m : (7 * row + 17 * s) % m;
+                cols[i] = c;
+                vals[i] = (i % 29 - 14) / 11.0;
+                if(c >= 0 && c < m) sum = std::fma(vals[i], input[c], sum);
+            }
+            expected[row + 1] = sum;
+        }
+
+        double* guarded_y;
+        HIP_CHECK(hipMalloc(&A.ell_col_ind, cols.size() * sizeof(index_int_t)));
+        HIP_CHECK(hipMalloc(&A.ell_val, vals.size() * sizeof(double)));
+        HIP_CHECK(hipMalloc(&x.d_values, input.size() * sizeof(double)));
+        HIP_CHECK(hipMalloc(&guarded_y, output.size() * sizeof(double)));
+        y.d_values = guarded_y + 1;
+        HIP_CHECK(hipMemcpy(A.ell_col_ind, cols.data(), cols.size() * sizeof(index_int_t), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(A.ell_val, vals.data(), vals.size() * sizeof(double), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(x.d_values, input.data(), input.size() * sizeof(double), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(guarded_y, output.data(), output.size() * sizeof(double), hipMemcpyHostToDevice));
+        EXPECT_EQ(ComputeSPMV(A, x, y), 0);
+        HIP_CHECK(hipMemcpy(output.data(), guarded_y, output.size() * sizeof(double), hipMemcpyDeviceToHost));
+        EXPECT_EQ(output, expected); // includes both output guards
+        HIP_CHECK(hipFree(guarded_y));
+        HIP_CHECK(hipFree(x.d_values));
+        HIP_CHECK(hipFree(A.ell_val));
+        HIP_CHECK(hipFree(A.ell_col_ind));
+    }
+    stream_interior = saved_stream;
 }
 
 TEST_P(parameterized_rochpcg, rochpcg)

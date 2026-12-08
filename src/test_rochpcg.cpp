@@ -33,7 +33,10 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <numeric>
 #include <vector>
 #include <hip/hip_runtime_api.h>
 
@@ -54,6 +57,7 @@
 #include "CGData.hpp"
 #include "ComputeSPMV.hpp"
 #include "ComputeSPMV_ref.hpp"
+#include "ComputeSYMGS.hpp"
 #include "ComputeMG_ref.hpp"
 #include "CG_ref.hpp"
 #include "OptimizeProblem.hpp"
@@ -181,6 +185,174 @@ TEST(SpMV, InteriorColorTails)
         HIP_CHECK(hipFree(A.ell_col_ind));
     }
     stream_interior = saved_stream;
+}
+
+template <typename T>
+static T* device_copy(const std::vector<T>& values)
+{
+    T* ptr;
+    const size_t bytes = values.size() * sizeof(T);
+    HIP_CHECK(deviceMalloc(reinterpret_cast<void**>(&ptr), bytes));
+    HIP_CHECK(hipMemcpy(ptr, values.data(), bytes, hipMemcpyHostToDevice));
+    return ptr;
+}
+
+TEST(Memory, BackwardTileTagBound)
+{
+    EXPECT_EQ(MaxBackwardTileBytes(0), 0u);
+    EXPECT_EQ(MaxBackwardTileBytes(199999), 0u);
+    const auto first = MaxBackwardTileBytes(200000);
+    if(first == 0) // Unsupported device, index width or build.
+    {
+        EXPECT_EQ(MaxBackwardTileBytes(1L << 28), 0u);
+        return;
+    }
+
+    EXPECT_EQ(first, 1563u);
+    // Two colors, each with a one-row tail. Rounding just the total row
+    // count would lose a tag.
+    EXPECT_EQ(MaxBackwardTileBytes(2 * 262145), 4098u);
+    constexpr local_int_t rows = (1L << 28);
+    // Split as (rows/2 - 127) + (rows/2 + 127): the tails require a second pool page.
+    EXPECT_GT(MaxBackwardTileBytes(rows), 1u << 21);
+    EXPECT_LE(MaxBackwardTileBytes(rows), (1u << 21) + MAX_COLORS);
+}
+
+TEST(SYMGS, MixedUniformAndTailTiles)
+{
+    // Three independent colors. Each group has one lower row, 25 middle rows
+    // and 10 upper rows. The middle color is large enough for the production
+    // backward dispatch (200025 rows), with an 89-row final tile.
+    constexpr int groups = 8001, middle = groups, upper = middle + 25 * groups;
+    constexpr int first_changed = upper + 8 * groups, m = upper + 10 * groups, width = 27;
+    std::vector<index_int_t> cols(m * width, -1), nnz(m, 0);
+    std::vector<double> vals(cols.size(), 0.0), rhs(m), expected(m), actual(m);
+    auto append = [&](int row, int col, double value) {
+        const int idx = nnz[row]++ * m + row;
+        cols[idx] = col;
+        vals[idx] = value;
+    };
+    auto edge = [&](int row, int col) {
+        const double value = -(1 + (13 * row + 17 * col) % 7) / 8.0;
+        append(row, col, value);
+        append(col, row, value);
+    };
+    for(int row = 0; row < m; ++row)
+    {
+        rhs[row] = (row % 37 - 18) / 4.0;
+        append(row, row, row % 3 ? 32.0 : 64.0);
+        if(row < middle)
+        {
+            // One missing lower edge mixes the diagonal slots of the first middle tile.
+            for(int j = 0; j < 25; ++j)
+                if(row != 0 || j != 0) edge(row, middle + 25 * row + j);
+        }
+        else if(row < upper)
+        {
+            // Eight upper neighbors precede the prolongation, two can change.
+            // Occasionally omit the first neighbor to exercise rows that cannot
+            // reuse their eight-entry prefix. Slots remain in column order.
+            for(int j = 0; j < 10; ++j)
+                if(j != 0 || row % 31 != 0) edge(row, upper + j * groups + (row - middle) / 25);
+        }
+    }
+
+    // Use the ordinary HPCG runtime for the setup workspace and memory pool.
+    char name[] = "rochpcg-test", dim[] = "64", dev[32];
+    std::snprintf(dev, sizeof(dev), "--dev=%d", device_id);
+    char* args[] = {name, dim, dim, dim, dev, nullptr};
+    char** argv = args;
+    int argc = 5;
+    HPCG_Params params{};
+    ASSERT_EQ(HPCG_Init(&argc, &argv, params), 0);
+
+    SparseMatrix A{};
+    InitializeSparseMatrix(A, new Geometry{});
+    A.geom->size = 1; // Each MPI rank tests an independent local matrix.
+    A.localNumberOfRows = A.localNumberOfColumns = m;
+    A.ell_width = width;
+    A.nblocks = 3;
+    A.ublocks = 1;
+    A.sizes = new index_int_t[3]{middle, upper - middle, m - upper};
+    A.offsets = new index_int_t[4]{0, middle, upper, m};
+    A.ell_col_ind = device_copy(cols);
+    A.ell_val = device_copy(vals);
+    std::vector<index_int_t> identity(m);
+    std::iota(identity.begin(), identity.end(), 0);
+    A.perm = device_copy(identity);
+    A.d_localToGlobalMap = device_copy(std::vector<global_int_t>(identity.begin(), identity.end()));
+
+    // Let production setup infer both the sweep lengths and which sums to keep.
+    MGData mg{};
+    Vector rc{};
+    rc.localLength = m - first_changed;
+    mg.rc = &rc;
+    mg.d_f2cOperator = device_copy(std::vector<index_int_t>(identity.begin() + first_changed, identity.end()));
+    A.mgData = &mg;
+    ExtractDiagonal(A);
+    ExtractSweepLengths(A);
+    ExtractKeptSweepLengths(A);
+    bool expect_plan = MaxBackwardTileBytes(m) != 0;
+#ifdef HPCG_MEMMGMT
+    expect_plan = expect_plan && allocator.HasBackwardTileBudget();
+#endif
+    EXPECT_EQ(A.backward_tiles != nullptr, expect_plan);
+    if(BranchFreeRows())
+        EXPECT_EQ(A.upper_keep ? A.upper_keep[1] : 0, 8);
+
+    Vector r{}, x{};
+    r.localLength = m;
+    r.d_values = device_copy(rhs);
+    HIPInitializeVector(x, m);
+    auto compare_sweep = [&]() {
+        // Direct serial Gauss-Seidel: no tiles, diagonal indices or cached sums.
+        auto relax = [&](int row) {
+            double sum = rhs[row], diagonal = 0.0;
+            for(int p = 0; p < nnz[row]; ++p)
+            {
+                const int idx = p * m + row, col = cols[idx];
+                if(col == row) diagonal = vals[idx];
+                else sum = std::fma(-vals[idx], expected[col], sum);
+            }
+            expected[row] = sum / diagonal;
+        };
+        for(int row = 0; row < m; ++row) relax(row);
+        for(int row = m - 1; row >= 0; --row) relax(row);
+        HIP_CHECK(hipStreamSynchronize(stream_interior));
+        HIP_CHECK(hipMemcpy(actual.data(), x.d_values, m * sizeof(double), hipMemcpyDeviceToHost));
+        for(int row = 0; row < m; ++row)
+            ASSERT_NEAR(actual[row], expected[row], 1e-13) << "row " << row;
+    };
+
+    for(bool keep : {false, true})
+    {
+        SCOPED_TRACE(keep ? "keep" : "zero");
+        HIPZeroVector(x);
+        std::fill(expected.begin(), expected.end(), 0.0);
+        EXPECT_EQ(ComputeSYMGSZeroGuess(A, r, x, keep), 0);
+        compare_sweep();
+        if(keep)
+        {
+            SCOPED_TRACE("post");
+            for(int row = first_changed; row < m; ++row)
+            {
+                const double correction = (1 + row % 7) / 8.0;
+                actual[row] += correction;
+                expected[row] += correction;
+            }
+            HIP_CHECK(hipMemcpy(x.d_values + first_changed, actual.data() + first_changed,
+                                (m - first_changed) * sizeof(double), hipMemcpyHostToDevice));
+            EXPECT_EQ(ComputeSYMGS(A, r, x, true), 0);
+            compare_sweep();
+        }
+    }
+
+    HIPDeleteVector(x);
+    HIPDeleteVector(r);
+    HIP_CHECK(deviceFree(mg.d_f2cOperator));
+    A.mgData = nullptr; // The injection description above is borrowed.
+    DeleteMatrix(A);
+    HPCG_Finalize();
 }
 
 TEST_P(parameterized_rochpcg, rochpcg)

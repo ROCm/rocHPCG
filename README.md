@@ -56,12 +56,17 @@ You can build rocHPCG with specific ROCm versions by passing the directory to th
 ./install.sh -di --with-rocm=/my/rocm-x.y.z/
 ```
 
-On MI455X (`gfx1250`), rocHPCG automatically uses tensor DMA (TDM) to stage the
-values and column indices for width-27 interior SpMV. The gathered vector, MPI
-halo and coarse-grid paths are unchanged. Other devices, or compilers without
-the required HIP header and intrinsics, use the direct-load kernel. No runtime
-flag is needed. To compare against direct loads on the same GPU, invoke CMake
-directly with `-DOPT_TDM_SPMV=OFF`.
+On MI455X (`gfx1250`), rocHPCG automatically uses tensor DMA (TDM) to stage
+matrix values and column indices for width-27 interior SpMV and eligible SYMGS
+sweeps. The zero-guess forward sweep stages long lower prefixes. The backward
+sweep stages tiles with a common diagonal position in large, supported colors;
+mixed tiles and unsupported shapes use direct loads. If the device pool fits
+the problem but not the backward tile tags, only the backward sweep falls back
+to direct loads. Vector gathers and MPI halo updates are unchanged. No
+environment variables or runtime flags are needed.
+Other GPUs and compilers without the required HIP support use direct loads.
+For a direct-load comparison on MI455X, build with `-DOPT_TDM_SYMGS=OFF` (smoothers)
+or `-DOPT_TDM_SPMV=OFF` (SpMV); the two CMake options are independent.
 
 ## Running rocHPCG benchmark application
 You can run the rocHPCG benchmark application by either using command line parameters or the `hpcg.dat` input file

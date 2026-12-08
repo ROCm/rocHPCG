@@ -72,6 +72,12 @@ typedef std::map< global_int_t, index_int_t > GlobalToLocalMap;
 using GlobalToLocalMap = std::unordered_map< global_int_t, index_int_t >;
 #endif
 
+// Only allocated for matrices with backward-sweep tiles suitable for TDM.
+struct BackwardTilePlan {
+  signed char* diag;       // device: common diagonal slot, -1 for a mixed tile
+  std::vector<int> start;  // host: first tag per color, -1 to use the stock launcher
+};
+
 struct SparseMatrix_STRUCT {
   char  * title; //!< name of the sparse matrix
   Geometry * geom; //!< geometry associated with this matrix
@@ -162,8 +168,17 @@ struct SparseMatrix_STRUCT {
   double* lower_sum; //!< Row sums of the forward sweep at the diagonal
   index_int_t* upper_keep; //!< Row entries after the diagonal whose sum the pre-smoother keeps for the post-smoother
   index_int_t first_changed; //!< First row the prolongation writes
+  BackwardTilePlan* backward_tiles; //!< Optional uniform-diagonal tags for backward TDM sweeps
 };
 typedef struct SparseMatrix_STRUCT SparseMatrix;
+
+inline void ClearBackwardTiles(SparseMatrix& A) {
+  if(A.backward_tiles) {
+    HIP_CHECK(deviceFree(A.backward_tiles->diag));
+    delete A.backward_tiles;
+    A.backward_tiles = nullptr;
+  }
+}
 
 /*!
   Initializes the known system matrix data structure members to 0.
@@ -235,6 +250,7 @@ inline void InitializeSparseMatrix(SparseMatrix & A, Geometry * geom) {
   A.lower_sum = NULL;
   A.upper_keep = NULL;
   A.first_changed = 0;
+  A.backward_tiles = nullptr;
 
   return;
 }
@@ -351,6 +367,7 @@ inline void DeleteMatrix(SparseMatrix & A) {
   delete[] A.lower_len;
   delete[] A.upper_len;
   delete[] A.upper_keep;
+  ClearBackwardTiles(A);
 
   return;
 }

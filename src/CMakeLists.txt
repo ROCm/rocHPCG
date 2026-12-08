@@ -1,4 +1,4 @@
-# Modifications (c) 2019-2023 Advanced Micro Devices, Inc.
+# Modifications (c) 2019-2026 Advanced Micro Devices, Inc.
 #
 # Redistribution and use in source and binary forms, with or without modification,
 # are permitted provided that the following conditions are met:
@@ -135,6 +135,9 @@ if(OPT_MEMMGMT)
 endif()
 if(OPT_DEFRAG)
   target_compile_definitions(rochpcg PRIVATE DEFRAG_OPT)
+endif()
+if(OPT_TDM_SPMV AND GPU_TARGETS MATCHES "(^|;)(${tdm_arch_regex}|native)(:|;|$)")
+  target_compile_definitions(rochpcg PRIVATE HPCG_TDM_SPMV)
 endif()
 if(GPU_AWARE_MPI)
   target_compile_definitions(rochpcg PRIVATE GPU_AWARE_MPI)

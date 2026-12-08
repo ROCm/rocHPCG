@@ -160,6 +160,8 @@ struct SparseMatrix_STRUCT {
   index_int_t* lower_len; //!< Row entries visited by the branch-free forward sweep
   index_int_t* upper_len; //!< Row entries visited by the branch-free backward sweep
   double* lower_sum; //!< Row sums of the forward sweep at the diagonal
+  index_int_t* upper_keep; //!< Row entries after the diagonal whose sum the pre-smoother keeps for the post-smoother
+  index_int_t first_changed; //!< First row the prolongation writes
 };
 typedef struct SparseMatrix_STRUCT SparseMatrix;
 
@@ -231,6 +233,8 @@ inline void InitializeSparseMatrix(SparseMatrix & A, Geometry * geom) {
   A.lower_len = NULL;
   A.upper_len = NULL;
   A.lower_sum = NULL;
+  A.upper_keep = NULL;
+  A.first_changed = 0;
 
   return;
 }
@@ -346,6 +350,7 @@ inline void DeleteMatrix(SparseMatrix & A) {
   delete[] A.offsets;
   delete[] A.lower_len;
   delete[] A.upper_len;
+  delete[] A.upper_keep;
 
   return;
 }

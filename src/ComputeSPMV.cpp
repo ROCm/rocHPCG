@@ -50,17 +50,32 @@
 #include "ExchangeHalo.hpp"
 
 #include <hip/hip_runtime.h>
+#include <climits>
+#include <cstdint>
+
+#if defined(HPCG_TDM_SPMV) && __has_include(<hip/amd_detail/amd_gfx1250_TDM.h>)
+#define HPCG_TDM_DISPATCH
+#if (defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__gfx12_5_generic__)) && \
+    __has_builtin(__builtin_amdgcn_tensor_load_to_lds) && __has_builtin(__builtin_amdgcn_s_wait_tensorcnt)
+#include <hip/amd_detail/amd_gfx1250_TDM.h>
+#define HPCG_TDM_DEVICE
+#endif
+#endif
 
 // Blocks of all colors covering the same region of the grid run together,
-// which keeps the gathered vector entries in cache
+// which keeps the gathered vector entries in cache. The last color block also
+// takes the rows left over by the division, so the grid is sized for it.
 #define LAUNCH_SPMV_ELL(kernel, blocksize, width)                                                     \
     {                                                                                                 \
-        dim3 blocks = dim3(A.nblocks, (A.localNumberOfRows - 1) / (A.nblocks * blocksize) + 1);       \
+        index_int_t rows_per_block = A.localNumberOfRows / A.nblocks;                                 \
+        index_int_t last_block     = A.localNumberOfRows - (A.nblocks - 1) * rows_per_block;          \
+                                                                                                      \
+        dim3 blocks = dim3(A.nblocks, (last_block - 1) / blocksize + 1);                              \
         dim3 threads(blocksize);                                                                      \
                                                                                                       \
         kernel<blocksize, width><<<blocks, threads, 0, stream_interior>>>(                            \
             A.localNumberOfRows,                                                                      \
-            A.localNumberOfRows / A.nblocks,                                                          \
+            rows_per_block,                                                                           \
             A.ell_col_ind,                                                                            \
             A.ell_val,                                                                                \
             x.d_values,                                                                               \
@@ -171,6 +186,144 @@ __global__ void kernel_spmv_ell_branchfree(index_int_t m,
     __builtin_nontemporal_store(sum, y + row);
 }
 
+#ifdef HPCG_TDM_DISPATCH
+namespace {
+constexpr unsigned tile_rows = 128;
+constexpr unsigned panel_slots = 9;
+constexpr unsigned panel_count = 3;
+static_assert(panel_slots * panel_count == 27);
+
+struct alignas(128) EllPanel
+{
+    double      val[panel_slots * tile_rows];
+    index_int_t col[panel_slots * tile_rows];
+};
+
+// Each architecture in a fat binary has its own device pass. In particular,
+// seeing the descriptor header on the host does not guarantee TDM codegen.
+__device__ __constant__ bool tdm_compiled =
+#ifdef HPCG_TDM_DEVICE
+    sizeof(index_int_t) == 4;
+#else
+    false;
+#endif
+
+#ifdef HPCG_TDM_DEVICE
+template <typename T>
+__device__ __forceinline__ void load_rectangle(T* dst, const T* src, unsigned m, unsigned rows)
+{
+    // Row-contiguous dwords, one ELL slot per pitched line. Transfer doubles
+    // bit-for-bit as pairs of dwords. A tail packs only its live rows in LDS.
+    constexpr unsigned words = sizeof(T) / sizeof(uint32_t);
+    gfx1250_TDM_GROUP0 addr{};
+    addr.globalAddr(reinterpret_cast<uintptr_t>(src));
+    addr.ldsAddr(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst)));
+    gfx1250_TDM_GROUP1 shape{};
+    shape.dataSize(2); // 32-bit elements
+    shape.tensorDim0(rows * words);
+    shape.tileDim0(rows * words);
+    shape.tensorDim1(panel_slots);
+    shape.tileDim1(panel_slots);
+    // m is a nonnegative 32-bit index, so even the FP64 dword pitch fits.
+    // Some HIP versions shift a 32-bit argument by 32 in tensorDim0Stride().
+    shape.m_tensor_dim0_stride_lo = m * words;
+    const __hip_uint32x4 zero4{};
+    const __hip_uint32x8 zero8{};
+    __builtin_amdgcn_tensor_load_to_lds(addr.m_bitfield, shape.m_bitfield, zero4, zero4, zero8, 0);
+}
+
+__device__ __forceinline__ void load_panel(EllPanel& panel, const index_int_t* col,
+                                           const double* val, unsigned m, unsigned rows)
+{
+    if(__builtin_amdgcn_readfirstlane(threadIdx.x) == 0) // one producer wave
+    {
+        load_rectangle(panel.val, val, m, rows);
+        load_rectangle(panel.col, col, m, rows);
+    }
+}
+#endif
+
+__global__ __launch_bounds__(tile_rows)
+void kernel_spmv_ell_tdm(unsigned m, unsigned rows_per_color,
+                         const index_int_t* __restrict__ col, const double* __restrict__ val,
+                         const double* __restrict__ x, double* __restrict__ y)
+{
+#ifdef HPCG_TDM_DEVICE
+    const unsigned begin = blockIdx.x * rows_per_color;
+    const unsigned end = blockIdx.x + 1 == gridDim.x ? m : begin + rows_per_color;
+    const unsigned tile = blockIdx.y + blockIdx.z * gridDim.y;
+    const size_t first = begin + size_t(tile) * tile_rows;
+    if(first >= end) return; // uniform across the workgroup
+    const unsigned rows = min(tile_rows, end - static_cast<unsigned>(first));
+    const unsigned lane = threadIdx.x;
+    const unsigned row = first + lane;
+    __shared__ EllPanel panels[2];
+
+    double sum = 0.0;
+    load_panel(panels[0], col + first, val + first, m, rows);
+#pragma unroll
+    for(unsigned p = 0; p < panel_count; ++p)
+    {
+        // The producer drains its copies before the rendezvous. All waves
+        // also finish reading the old panel before the producer recycles it.
+        __builtin_amdgcn_s_wait_tensorcnt(0);
+        __syncthreads();
+        if(p + 1 < panel_count)
+        {
+            const size_t next = first + size_t(p + 1) * panel_slots * m;
+            load_panel(panels[(p + 1) % 2], col + next, val + next, m, rows);
+        }
+        if(lane < rows)
+        {
+#pragma unroll
+            for(unsigned s = 0; s < panel_slots; ++s)
+            {
+                const unsigned i = s * rows + lane;
+                const unsigned c = panels[p % 2].col[i];
+                // Read both LDS planes before masking padding. Putting the
+                // value load inside ?: serializes it behind the column test.
+                const double val_i = panels[p % 2].val[i];
+                const bool valid = c < m; // excludes negative padding and off-rank columns
+                sum = fma(valid ? val_i : 0.0, x[valid ? c : row], sum);
+            }
+        }
+    }
+    if(lane < rows) __builtin_nontemporal_store(sum, y + row);
+#endif
+}
+
+bool use_tdm_spmv()
+{
+    static thread_local int cached_device = -1;
+    static thread_local bool available = false;
+    int device;
+    HIP_CHECK(hipGetDevice(&device));
+    if(device != cached_device)
+    {
+        available = false;
+        if(ArchStartsWith("gfx1250"))
+            HIP_CHECK(hipMemcpyFromSymbol(&available, HIP_SYMBOL(tdm_compiled), sizeof(available)));
+        cached_device = device;
+    }
+    return available;
+}
+
+void launch_spmv_ell_tdm(const SparseMatrix& A, const Vector& x, Vector& y)
+{
+    const unsigned m = A.localNumberOfRows, colors = A.nblocks;
+    const unsigned per = m / colors, last = m - (colors - 1) * per;
+    const unsigned tiles = (last - 1) / tile_rows + 1;
+    // Keep neighboring colors adjacent in X. A large color can span more
+    // than the 65,535 workgroups allowed in a single Y dimension.
+    const unsigned z = (tiles - 1) / 65535 + 1;
+    const dim3 grid(colors, (tiles - 1) / z + 1, z);
+    kernel_spmv_ell_tdm<<<grid, tile_rows, 0, stream_interior>>>(
+        m, per, A.ell_col_ind, A.ell_val, x.d_values, y.d_values);
+    HIP_CHECK(hipGetLastError());
+}
+} // namespace
+#endif
+
 template <unsigned int BLOCKSIZE, unsigned int WIDTH>
 __launch_bounds__(BLOCKSIZE)
 __global__ void kernel_spmv_halo(index_int_t m,
@@ -237,12 +390,14 @@ int ComputeSPMV(const SparseMatrix& A, Vector& x, Vector& y)
     }
 #endif
 
-    if(&y != A.mgData->Axf)
+    if(&y != A.mgData->Axf && A.ell_width == 27 && A.localNumberOfRows > 0)
     {
-        if(A.ell_width == 27)
-        {
+#ifdef HPCG_TDM_DISPATCH
+        if(A.localNumberOfRows <= INT_MAX && use_tdm_spmv())
+            launch_spmv_ell_tdm(A, x, y);
+        else
+#endif
             LAUNCH_SPMV_ELL(kernel_spmv_ell_branchfree, 1024, 27)
-        }
     }
 
 #ifndef HPCG_NO_MPI

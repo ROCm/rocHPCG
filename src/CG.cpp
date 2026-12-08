@@ -13,7 +13,7 @@
 //@HEADER
 
 /* ************************************************************************
- * Modifications (c) 2019 Advanced Micro Devices, Inc.
+ * Modifications (c) 2019-2026 Advanced Micro Devices, Inc.
  *
  * Redistribution and use in source and binary forms, with or without modification,
  * are permitted provided that the following conditions are met:
@@ -143,6 +143,12 @@ int CG(const SparseMatrix & A, CGData & data, const Vector & b, Vector & x,
   // Record initial residual for convergence testing
   normr0 = normr;
 
+#ifndef HPCG_REFERENCE
+  // x = x + alpha*p is not needed inside the loop. It is applied together with
+  // the next update of p, which reads the same p, or after the loop.
+  bool x_pending = false;
+#endif
+
   // Start iterations
   // Convergence check accepts an error of no more than 6 significant digits of tolerance
   for (int k=1; k<=max_iter && normr/normr0 > tolerance * (1.0 + 1.0e-6); k++ ) {
@@ -160,15 +166,20 @@ int CG(const SparseMatrix & A, CGData & data, const Vector & b, Vector & x,
       oldrtz = rtz;
       TICK("DDOT"); ComputeDotProduct (nrow, r, z, rtz, t4, A.isDotProductOptimized); TOCK(t1); // rtz = r'*z
       beta = rtz/oldrtz;
+#ifndef HPCG_REFERENCE
+      TICK("WAXPBY"); ComputeFusedWAXPBYPair(nrow, 1.0, x, alpha, x, 1.0, z, beta, p); TOCK(t2); // x = x + alpha*p (previous alpha), p = beta*p + z
+      x_pending = false;
+#else
       TICK("WAXPBY"); ComputeWAXPBY (nrow, 1.0, z, beta, p, p, A.isWaxpbyOptimized);  TOCK(t2); // p = beta*p + z
+#endif
     }
 
     TICK("SpMV"); ComputeSPMV(A, p, Ap); TOCK(t3); // Ap = A*p
     TICK("DDOT"); ComputeDotProduct(nrow, p, Ap, pAp, t4, A.isDotProductOptimized); TOCK(t1); // alpha = p'*Ap
     alpha = rtz/pAp;
 #ifndef HPCG_REFERENCE
-    TICK("WAXPBY"); ComputeFusedWAXPBYDot(nrow, -alpha, Ap, r, normr, t4);
-            ComputeWAXPBY(nrow, 1.0, x, alpha, p, x, A.isWaxpbyOptimized); TOCK(t2); // x = x + alpha*p
+    TICK("WAXPBY"); ComputeFusedWAXPBYDot(nrow, -alpha, Ap, r, normr, t4); TOCK(t2); // r = r - alpha*Ap
+    x_pending = true;
 #else
     TICK("WAXPBY"); ComputeWAXPBY(nrow, 1.0, x, alpha, p, x, A.isWaxpbyOptimized);// x = x + alpha*p
             ComputeWAXPBY(nrow, 1.0, r, -alpha, Ap, r, A.isWaxpbyOptimized);  TOCK(t2);// r = r - alpha*Ap
@@ -182,6 +193,12 @@ int CG(const SparseMatrix & A, CGData & data, const Vector & b, Vector & x,
     if(A.geom->rank == 0 && verbose) printf("HIP Iteration = %d   Scaled Residual = %le\n", k, normr / normr0);
     niters = k;
   }
+
+#ifndef HPCG_REFERENCE
+  if (x_pending) {
+    TICK("WAXPBY"); ComputeWAXPBY(nrow, 1.0, x, alpha, p, x, A.isWaxpbyOptimized); TOCK(t2); // x = x + alpha*p
+  }
+#endif
 
   // Store times
   times[1] += t1; // dot-product time

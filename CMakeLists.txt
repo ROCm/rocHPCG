@@ -1,4 +1,4 @@
-# Modifications (c) 2019-2023 Advanced Micro Devices, Inc.
+# Modifications (c) 2019-2026 Advanced Micro Devices, Inc.
 #
 # Redistribution and use in source and binary forms, with or without modification,
 # are permitted provided that the following conditions are met:
@@ -84,6 +84,7 @@ option(BUILD_TEST "Build rocHPCG single-node test" OFF)
 # Optimization options
 option(OPT_MEMMGMT "Build with memory management module" ON)
 option(OPT_DEFRAG "Build with memory management defragmentation" ON)
+option(OPT_TDM_SPMV "Use tensor DMA for interior SpMV on supported gfx1250 builds" ON)
 option(GPU_AWARE_MPI "Enable use of GPU-Aware MPI functionality" OFF)
 
 # roctx Markers
@@ -91,6 +92,14 @@ option(OPT_ROCTX "Enable rocTX markers" OFF)
 
 # Dependencies
 include(cmake/Dependencies.cmake)
+
+# Honor CMake HIP target lists that include gfx1250 before the HIP package
+# can cache the host's GPU targets. Keep explicit and legacy overrides.
+set(tdm_arch_regex "gfx1250(-strict)?|gfx12-5-generic")
+if(NOT DEFINED GPU_TARGETS AND NOT DEFINED AMDGPU_TARGETS
+   AND CMAKE_HIP_ARCHITECTURES MATCHES "(^|;)(${tdm_arch_regex})(:|;|$)")
+  set(GPU_TARGETS "${CMAKE_HIP_ARCHITECTURES}" CACHE STRING "GPU architectures to build for")
+endif()
 
 # Find HIP package
 find_package(hip REQUIRED CONFIG)
@@ -117,7 +126,7 @@ endif()
 set(GPU_TARGETS "${AMDGPU_TARGETS}" CACHE STRING "GPU architectures to build for")
 
 # Setup version
-rocm_setup_version(VERSION 0.9.0)
+rocm_setup_version(VERSION 0.10.0)
 
 # rocHPCG source directory
 add_subdirectory(src)

@@ -256,8 +256,8 @@ void JPLColoring(SparseMatrix& A)
     // Number of vertices of each block
     A.sizes = new index_int_t[MAX_COLORS];
 
-    // Offset into blocks
-    A.offsets = new index_int_t[MAX_COLORS];
+    // Offset into blocks, with one entry past the last block
+    A.offsets = new index_int_t[MAX_COLORS + 1];
     A.offsets[0] = 0;
 
     // Determine blocksize

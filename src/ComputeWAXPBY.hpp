@@ -53,6 +53,16 @@ int ComputeWAXPBY(local_int_t n,
                   Vector& w,
                   bool& isOptimized);
 
+int ComputeFusedWAXPBYPair(local_int_t n,
+                           double alpha1,
+                           const Vector& x1,
+                           double beta1,
+                           Vector& w,
+                           double alpha2,
+                           const Vector& x2,
+                           double beta2,
+                           Vector& y);
+
 int ComputeFusedWAXPBYDot(local_int_t n,
                           double alpha,
                           const Vector& x,

@@ -137,6 +137,97 @@ int ComputeWAXPBY(local_int_t n,
     return 0;
 }
 
+// w = alpha1 * x1 + beta1 * y and y = alpha2 * x2 + beta2 * y with one read of y.
+// Both sums are formed as in kernel_waxpby. w may be x1. The launch has a fixed
+// size and every thread steps through the vectors.
+template <unsigned int BLOCKSIZE>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_waxpby_pair(local_int_t size,
+                                   double alpha1,
+                                   const double* x1,
+                                   double beta1,
+                                   double* w,
+                                   double alpha2,
+                                   const double* x2,
+                                   double beta2,
+                                   double* y)
+{
+    local_int_t gid = 2 * (blockIdx.x * BLOCKSIZE + threadIdx.x);
+    local_int_t inc = 2 * gridDim.x * BLOCKSIZE;
+
+    for(local_int_t idx = gid; idx + 1 < size; idx += inc)
+    {
+        double y_1 = __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&y[idx])->x);
+        double y_2 = __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&y[idx])->y);
+        double w_1 = fma(alpha1, __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&x1[idx])->x), beta1 * y_1);
+        double w_2 = fma(alpha1, __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&x1[idx])->y), beta1 * y_2);
+        double v_1 = fma(alpha2, __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&x2[idx])->x), beta2 * y_1);
+        double v_2 = fma(alpha2, __builtin_nontemporal_load(&reinterpret_cast<const double2*>(&x2[idx])->y), beta2 * y_2);
+        __builtin_nontemporal_store(w_1, &reinterpret_cast<double2*>(&w[idx])->x);
+        __builtin_nontemporal_store(w_2, &reinterpret_cast<double2*>(&w[idx])->y);
+        __builtin_nontemporal_store(v_1, &reinterpret_cast<double2*>(&y[idx])->x);
+        __builtin_nontemporal_store(v_2, &reinterpret_cast<double2*>(&y[idx])->y);
+    }
+}
+
+/*!
+  Routine to compute two updates that share the vector y in one pass:
+  w = alpha1*x1 + beta1*y followed by y = alpha2*x2 + beta2*y
+
+  The results are those of ComputeWAXPBY(n, alpha1, x1, beta1, y, w) followed
+  by ComputeWAXPBY(n, alpha2, x2, beta2, y, y). w may be x1; otherwise the
+  vectors must be distinct.
+
+  @param[in] n the number of vector elements (on this processor)
+  @param[in] alpha1, beta1 the scalars applied to x1 and y for w
+  @param[in] x1 the input vector of the first update
+  @param[out] w the output vector of the first update
+  @param[in] alpha2, beta2 the scalars applied to x2 and y for the new y
+  @param[in] x2 the input vector of the second update
+  @param[inout] y the input vector of both updates, overwritten by the second one
+
+  @return returns 0 upon success and non-zero otherwise
+
+  @see ComputeWAXPBY
+*/
+int ComputeFusedWAXPBYPair(local_int_t n,
+                           double alpha1,
+                           const Vector& x1,
+                           double beta1,
+                           Vector& w,
+                           double alpha2,
+                           const Vector& x2,
+                           double beta2,
+                           Vector& y)
+{
+    assert(x1.localLength >= n);
+    assert(w.localLength >= n);
+    assert(x2.localLength >= n);
+    assert(y.localLength >= n);
+    assert(y.d_values != x1.d_values && y.d_values != w.d_values);
+    assert(x2.d_values != w.d_values);
+
+    constexpr unsigned blocksize = 1024;
+    kernel_waxpby_pair<blocksize><<<blocksize, blocksize, 0, stream_interior>>>(
+                                             n,
+                                             alpha1,
+                                             x1.d_values,
+                                             beta1,
+                                             w.d_values,
+                                             alpha2,
+                                             x2.d_values,
+                                             beta2,
+                                             y.d_values);
+    if ( n % 2 ) {
+        // if n is odd, the kernel skips the last entry
+        double last = y.d_values[n - 1];
+        w.d_values[n - 1] = alpha1 * x1.d_values[n - 1] + beta1 * last;
+        y.d_values[n - 1] = alpha2 * x2.d_values[n - 1] + beta2 * last;
+    }
+
+    return 0;
+}
+
 template <unsigned int BLOCKSIZE>
 __launch_bounds__(BLOCKSIZE)
 __global__ void kernel_fused_waxpby_dot_part1(local_int_t size,

@@ -125,7 +125,7 @@ endforeach()
 set(GPU_TARGETS "${AMDGPU_TARGETS}" CACHE STRING "GPU architectures to build for")
 
 # Setup version
-rocm_setup_version(VERSION 0.9.0)
+rocm_setup_version(VERSION 0.10.0)
 
 # rocHPCG source directory
 add_subdirectory(src)

@@ -46,10 +46,14 @@
 #include "SparseMatrix.hpp"
 #include "Vector.hpp"
 
-int ComputeSYMGS(const SparseMatrix & A, const Vector& r, Vector& x);
-int ComputeSYMGSZeroGuess(const SparseMatrix & A, const Vector& r, Vector& x);
+int ComputeSYMGS(const SparseMatrix & A, const Vector& r, Vector& x, bool kept_sums = false);
+int ComputeSYMGSZeroGuess(const SparseMatrix & A, const Vector& r, Vector& x, bool keep_sums = false);
 
 // Row entries visited by the branch-free sweeps, needs ExtractDiagonal
 void ExtractSweepLengths(SparseMatrix& A);
+
+// Row entries whose sum the pre-smoother of ComputeMG keeps for its
+// post-smoother, needs ExtractSweepLengths
+void ExtractKeptSweepLengths(SparseMatrix& A);
 
 #endif // COMPUTESYMGS_HPP

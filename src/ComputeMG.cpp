@@ -67,9 +67,14 @@ int ComputeMG(const SparseMatrix& A, const Vector& r, Vector& x)
 
     if(A.mgData != 0)
     {
-        RETURN_IF_HPCG_ERROR(ComputeSYMGSZeroGuess(A, r, x));
-
         int numberOfPresmootherSteps = A.mgData->numberOfPresmootherSteps;
+        int numberOfPostsmootherSteps = A.mgData->numberOfPostsmootherSteps;
+
+        // The first post-smoother step can continue from sums of the
+        // pre-smoother if only the prolongation changes x in between
+        const bool keep_sums = numberOfPresmootherSteps == 1 && numberOfPostsmootherSteps > 0;
+
+        RETURN_IF_HPCG_ERROR(ComputeSYMGSZeroGuess(A, r, x, keep_sums));
 
         for(int i = 1; i < numberOfPresmootherSteps; ++i)
         {
@@ -86,11 +91,9 @@ int ComputeMG(const SparseMatrix& A, const Vector& r, Vector& x)
         RETURN_IF_HPCG_ERROR(ComputeMG(*A.Ac, *A.mgData->rc, *A.mgData->xc));
         RETURN_IF_HPCG_ERROR(ComputeProlongation(A, x));
 
-        int numberOfPostsmootherSteps = A.mgData->numberOfPostsmootherSteps;
-
         for(int i = 0; i < numberOfPostsmootherSteps; ++i)
         {
-            RETURN_IF_HPCG_ERROR(ComputeSYMGS(A, r, x));
+            RETURN_IF_HPCG_ERROR(ComputeSYMGS(A, r, x, keep_sums && i == 0));
         }
     }
     else

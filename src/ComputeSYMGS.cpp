@@ -352,6 +352,116 @@ __global__ void kernel_symgs_backward_sweep_branchfree(index_int_t m,
     __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv_diag + row), y + row);
 }
 
+// Stored instead of a sum by kernel_backward_sweep_0_keep for the rows where
+// kernel_symgs_forward_sweep_keep has to visit all entries after the diagonal.
+// The kernels compare the bits, the value itself is never used
+#define SYMGS_NO_KEPT_SUM 0x7ff8dead0000beefULL
+
+__device__ __forceinline__ unsigned long long sum_bits(double sum)
+{
+    unsigned long long bits;
+    __builtin_memcpy(&bits, &sum, sizeof(bits));
+    return bits;
+}
+
+__device__ __forceinline__ double bits_sum(unsigned long long bits)
+{
+    double sum;
+    __builtin_memcpy(&sum, &bits, sizeof(sum));
+    return sum;
+}
+
+// Variant of kernel_symgs_forward_sweep_branchfree for the post-smoother of
+// ComputeMG. The first KEEP entries after the diagonal are columns that did
+// not change since kernel_backward_sweep_0_keep stored the sum over them in
+// kept_sum, so the sweep adds that sum and visits only the CHG entries behind
+// them. kept_sum is A.lower_sum, the row then gets the sum for
+// kernel_symgs_backward_sweep_branchfree as usual
+template <unsigned int BLOCKSIZE, int WIDTH, int KEEP, int CHG>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_symgs_forward_sweep_keep(index_int_t m,
+                                                index_int_t block_nrow,
+                                                index_int_t offset,
+                                                const index_int_t* __restrict__ ell_col_ind,
+                                                const double* __restrict__ ell_val,
+                                                const index_int_t* __restrict__ diag_idx,
+                                                const double* __restrict__ inv_diag,
+                                                const double* __restrict__ x,
+                                                double* __restrict__ y,
+                                                double* __restrict__ kept_sum)
+{
+    index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
+
+    if(gid >= block_nrow)
+    {
+        return;
+    }
+
+    index_int_t row  = gid + offset;
+    index_int_t diag = __builtin_nontemporal_load(diag_idx + row);
+
+    global_int_t idx = row;
+
+    double sum  = __builtin_nontemporal_load(x + row);
+    double kept = __builtin_nontemporal_load(kept_sum + row);
+
+#pragma unroll
+    for(index_int_t p = 0; p < WIDTH - 1 - KEEP - CHG; ++p)
+    {
+        index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+        double val = __builtin_nontemporal_load(ell_val + idx);
+
+        bool valid = p < diag;
+
+        double prod = fma(-val, y[valid ? col : row], sum);
+        sum = valid ? prod : sum;
+
+        idx += m;
+    }
+
+    __builtin_nontemporal_store(sum, kept_sum + row);
+
+    idx = (global_int_t)diag * m + row;
+
+    if(sum_bits(kept) == SYMGS_NO_KEPT_SUM)
+    {
+#pragma unroll
+        for(index_int_t p = 0; p < KEEP; ++p)
+        {
+            idx += m;
+
+            index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+            double val = __builtin_nontemporal_load(ell_val + idx);
+
+            bool valid = col >= 0;
+
+            double prod = fma(-val, y[valid ? col : row], sum);
+            sum = valid ? prod : sum;
+        }
+    }
+    else
+    {
+        sum += kept;
+        idx += (global_int_t)KEEP * m;
+    }
+
+#pragma unroll
+    for(index_int_t p = 0; p < CHG; ++p)
+    {
+        idx += m;
+
+        index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+        double val = __builtin_nontemporal_load(ell_val + idx);
+
+        bool valid = col >= 0;
+
+        double prod = fma(-val, y[valid ? col : row], sum);
+        sum = valid ? prod : sum;
+    }
+
+    __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv_diag + row), y + row);
+}
+
 template <unsigned int BLOCKSIZE, unsigned int WIDTH, bool UNROLL=true>
 __launch_bounds__(BLOCKSIZE)
 __global__ void kernel_symgs_sweep(index_int_t m,
@@ -871,6 +981,198 @@ __device__ void max_of_32_threads(index_int_t& a, index_int_t& b, index_int_t& c
     }
 }
 
+// Variant of kernel_backward_sweep_0_branchfree for the pre-smoother of
+// ComputeMG: all rows visit the KEEP + CHG entries after their diagonal and
+// store the sum over the first KEEP of them for
+// kernel_symgs_forward_sweep_keep. That sum is only of use if none of its
+// columns changes in between, which are the columns below first_changed. The
+// columns of a row ascend, so that holds if it holds for the last one
+template <unsigned int BLOCKSIZE, int KEEP, int CHG>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_backward_sweep_0_keep(index_int_t m,
+                                             index_int_t block_nrow,
+                                             index_int_t offset,
+                                             index_int_t first_changed,
+                                             const index_int_t* __restrict__ ell_col_ind,
+                                             const double* __restrict__ ell_val,
+                                             const index_int_t* __restrict__ diag_idx,
+                                             const double* __restrict__ inv_diag,
+                                             double* __restrict__ x,
+                                             double* __restrict__ kept_sum)
+{
+    index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
+
+    if(gid >= block_nrow)
+    {
+        return;
+    }
+
+    index_int_t row  = gid + offset;
+    index_int_t diag = __builtin_nontemporal_load(diag_idx + row);
+
+    global_int_t idx = (global_int_t)diag * m + row;
+
+    double diag_val = __builtin_nontemporal_load(ell_val + idx);
+
+    double kept = 0.0;
+    index_int_t last = -1;
+
+#pragma unroll
+    for(index_int_t p = 0; p < KEEP; ++p)
+    {
+        idx += m;
+
+        index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+        double val = __builtin_nontemporal_load(ell_val + idx);
+
+        bool valid = col >= offset && col < m;
+
+        double prod = fma(-val, x[valid ? col : row], kept);
+        kept = valid ? prod : kept;
+
+        last = col;
+    }
+
+    bool unchanged = last >= offset && last < first_changed;
+
+    __builtin_nontemporal_store(bits_sum(unchanged ? sum_bits(kept) : SYMGS_NO_KEPT_SUM), kept_sum + row);
+
+    // Scale result with diagonal entry
+    double sum = fma(x[row], diag_val, kept);
+
+#pragma unroll
+    for(index_int_t p = 0; p < CHG; ++p)
+    {
+        idx += m;
+
+        index_int_t col = __builtin_nontemporal_load(ell_col_ind + idx);
+        double val = __builtin_nontemporal_load(ell_val + idx);
+
+        bool valid = col >= offset && col < m;
+
+        double prod = fma(-val, x[valid ? col : row], sum);
+        sum = valid ? prod : sum;
+    }
+
+    __builtin_nontemporal_store(sum * __builtin_nontemporal_load(inv_diag + row), x + row);
+}
+
+// Smallest row the prolongation writes
+template <unsigned int BLOCKSIZE>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_first_prolongation_row(index_int_t size,
+                                              const index_int_t* __restrict__ f2cOperator,
+                                              const index_int_t* __restrict__ perm_fine,
+                                              index_int_t* out)
+{
+    index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
+
+    if(gid >= size)
+    {
+        return;
+    }
+
+    atomicMin(out, perm_fine[f2cOperator[gid]]);
+}
+
+// Largest number of entries after the diagonal that a row of a color has up
+// to its last column below first_changed
+template <unsigned int BLOCKSIZE, int WIDTH>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_kept_length(index_int_t m,
+                                   index_int_t block_nrow,
+                                   index_int_t offset,
+                                   index_int_t first_changed,
+                                   const index_int_t* __restrict__ ell_col_ind,
+                                   const index_int_t* __restrict__ diag_idx,
+                                   index_int_t* out)
+{
+    index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
+
+    if(gid >= block_nrow)
+    {
+        return;
+    }
+
+    index_int_t row  = gid + offset;
+    index_int_t diag = diag_idx[row];
+
+    index_int_t kept = 0;
+
+    for(index_int_t p = diag + 1; p < WIDTH; ++p)
+    {
+        index_int_t col = ell_col_ind[(global_int_t)p * m + row];
+
+        if(col >= offset && col < first_changed)
+        {
+            kept = p - diag;
+        }
+    }
+
+    atomicMax(out, kept);
+}
+
+// Checks the rows of a color for kernel_backward_sweep_0_keep and
+// kernel_symgs_forward_sweep_keep, which visit len entries after the diagonal
+// and keep the sum over the first keep of them:
+// out[0]: rows where the kernels would leave the row, or that keep their sum
+//         although one of its entries is not a column of this process below
+//         first_changed
+// out[1]: rows that do not keep their sum
+template <unsigned int BLOCKSIZE, int WIDTH>
+__launch_bounds__(BLOCKSIZE)
+__global__ void kernel_kept_rows(index_int_t m,
+                                 index_int_t block_nrow,
+                                 index_int_t offset,
+                                 index_int_t first_changed,
+                                 index_int_t keep,
+                                 index_int_t len,
+                                 const index_int_t* __restrict__ ell_col_ind,
+                                 const index_int_t* __restrict__ diag_idx,
+                                 index_int_t* out)
+{
+    index_int_t gid = blockIdx.x * BLOCKSIZE + threadIdx.x;
+
+    if(gid >= block_nrow)
+    {
+        return;
+    }
+
+    index_int_t row  = gid + offset;
+    index_int_t diag = diag_idx[row];
+
+    if(diag < 0 || diag + len >= WIDTH)
+    {
+        atomicAdd(out + 0, 1);
+        return;
+    }
+
+    index_int_t last = -1;
+    bool other = false;
+
+    for(index_int_t p = 1; p <= keep; ++p)
+    {
+        last = ell_col_ind[(global_int_t)(diag + p) * m + row];
+
+        if(last < offset || last >= first_changed)
+        {
+            other = true;
+        }
+    }
+
+    if(last >= offset && last < first_changed)
+    {
+        if(other)
+        {
+            atomicAdd(out + 0, 1);
+        }
+    }
+    else
+    {
+        atomicAdd(out + 1, 1);
+    }
+}
+
 // Largest extents of the rows of a color:
 // out[0]: number of leading entries the forward sweep visits
 // out[1]: number of entries after the diagonal the backward sweep visits
@@ -1140,6 +1442,132 @@ static bool resumes_lower_sum(int i, const SparseMatrix& A)
     return A.lower_sum != NULL && can_resume_lower_sum(i, A);
 }
 
+// Numbers of entries after the diagonal the sweeps that keep a sum are
+// compiled for: the entries the sum is kept of, and the ones behind them
+#define SYMGS_KEEP_LENGTHS(X)                                              \
+    X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15) X(16) \
+    X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24)
+#define SYMGS_CHANGED_LENGTHS(X) X(2) X(4) X(8)
+
+// Whether the pre-smoother of ComputeMG keeps sums of color i for its
+// post-smoother
+static bool keeps_upper_sum(int i, const SparseMatrix& A)
+{
+    return A.upper_keep != NULL && A.upper_keep[i] > 0;
+}
+
+void ExtractKeptSweepLengths(SparseMatrix& A)
+{
+    // The sums are kept in A.lower_sum, by the branch-free sweeps
+    if(!BranchFreeRows() || A.mgData == NULL || A.lower_sum == NULL || A.ell_width != 27)
+    {
+        return;
+    }
+
+    index_int_t m = A.localNumberOfRows;
+
+    // Two values per color
+    index_int_t* d_out = reinterpret_cast<index_int_t*>(workspace);
+    index_int_t out[2 * MAX_COLORS];
+
+    // Between the pre-smoother and the post-smoother of ComputeMG only the
+    // prolongation writes, to no row below this one
+    index_int_t size = A.mgData->rc->localLength;
+
+    HIP_CHECK(hipMemcpy(d_out, &m, sizeof(index_int_t), hipMemcpyHostToDevice));
+
+    kernel_first_prolongation_row<1024><<<(size - 1) / 1024 + 1, 1024>>>(
+        size,
+        A.mgData->d_f2cOperator,
+        A.perm,
+        d_out);
+
+    HIP_CHECK(hipMemcpy(&A.first_changed, d_out, sizeof(index_int_t), hipMemcpyDeviceToHost));
+
+    // Entries after the diagonal up to the last column below that row
+    HIP_CHECK(hipMemset(d_out, 0, sizeof(index_int_t) * A.nblocks));
+
+    for(int i = 0; i < A.nblocks; ++i)
+    {
+        if(resumes_lower_sum(i, A))
+        {
+            kernel_kept_length<1024, 27><<<(A.sizes[i] - 1) / 1024 + 1, 1024>>>(
+                m,
+                A.sizes[i],
+                A.offsets[i],
+                A.first_changed,
+                A.ell_col_ind,
+                A.diag_idx,
+                d_out + i);
+        }
+    }
+
+    HIP_CHECK(hipMemcpy(out, d_out, sizeof(index_int_t) * A.nblocks, hipMemcpyDeviceToHost));
+
+    // The sweeps visit the entries behind the kept ones, as many as the next
+    // compiled number
+    const index_int_t changed_lengths[] = {
+#define SYMGS_SWEEP_CASE(CHG) CHG,
+        SYMGS_CHANGED_LENGTHS(SYMGS_SWEEP_CASE)
+#undef SYMGS_SWEEP_CASE
+    };
+
+    index_int_t keep[MAX_COLORS];
+
+    HIP_CHECK(hipMemset(d_out, 0, sizeof(index_int_t) * 2 * A.nblocks));
+
+    for(int i = 0; i < A.nblocks; ++i)
+    {
+        keep[i] = 0;
+
+        if(!resumes_lower_sum(i, A))
+        {
+            continue;
+        }
+
+        for(index_int_t changed : changed_lengths)
+        {
+            if(changed >= A.upper_len[i] - out[i])
+            {
+                keep[i] = A.upper_len[i] - changed;
+                break;
+            }
+        }
+
+        switch(keep[i])
+        {
+#define SYMGS_SWEEP_CASE(KEEP) case KEEP:
+            SYMGS_KEEP_LENGTHS(SYMGS_SWEEP_CASE)
+#undef SYMGS_SWEEP_CASE
+            kernel_kept_rows<1024, 27><<<(A.sizes[i] - 1) / 1024 + 1, 1024>>>(
+                m,
+                A.sizes[i],
+                A.offsets[i],
+                A.first_changed,
+                keep[i],
+                A.upper_len[i],
+                A.ell_col_ind,
+                A.diag_idx,
+                d_out + 2 * i);
+            break;
+        default:
+            keep[i] = 0;
+        }
+    }
+
+    HIP_CHECK(hipMemcpy(out, d_out, sizeof(index_int_t) * 2 * A.nblocks, hipMemcpyDeviceToHost));
+
+    A.upper_keep = new index_int_t[A.nblocks];
+
+    for(int i = 0; i < A.nblocks; ++i)
+    {
+        // The kept sums have to be right, and most rows have to keep theirs
+        bool use = keep[i] > 0 && out[2 * i] == 0 && out[2 * i + 1] <= A.sizes[i] / 8;
+
+        A.upper_keep[i] = use ? keep[i] : 0;
+    }
+}
+
 // Sweeps the rows of color i with halo columns
 static void launch_symgs_halo_rows_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)
 {
@@ -1197,6 +1625,50 @@ static void launch_symgs_forward_sweep_branchfree(int i, const SparseMatrix& A, 
     launch_symgs_halo_rows_branchfree(i, A, r, x);
 }
 
+template <int CHG>
+static void launch_symgs_forward_sweep_keep_len(int i, const SparseMatrix& A, const Vector& r, Vector& x)
+{
+    dim3 blocks((A.sizes[i] - 1) / 1024 + 1);
+    dim3 threads(1024);
+
+    switch(A.upper_keep[i])
+    {
+#define SYMGS_SWEEP_CASE(KEEP)                                                                         \
+    case KEEP:                                                                                         \
+        kernel_symgs_forward_sweep_keep<1024, 27, KEEP, CHG><<<blocks, threads, 0, stream_interior>>>( \
+            A.localNumberOfRows,                                                                       \
+            A.sizes[i],                                                                                \
+            A.offsets[i],                                                                              \
+            A.ell_col_ind,                                                                             \
+            A.ell_val,                                                                                 \
+            A.diag_idx,                                                                                \
+            A.inv_diag,                                                                                \
+            r.d_values,                                                                                \
+            x.d_values,                                                                                \
+            A.lower_sum);                                                                              \
+        break;
+        SYMGS_KEEP_LENGTHS(SYMGS_SWEEP_CASE)
+#undef SYMGS_SWEEP_CASE
+    }
+}
+
+// Launches the forward sweep of color i that continues from the sums the
+// pre-smoother kept in A.lower_sum and fills A.lower_sum
+static void launch_symgs_forward_sweep_keep(int i, const SparseMatrix& A, const Vector& r, Vector& x)
+{
+    switch(A.upper_len[i] - A.upper_keep[i])
+    {
+#define SYMGS_SWEEP_CASE(CHG)                                  \
+    case CHG:                                                  \
+        launch_symgs_forward_sweep_keep_len<CHG>(i, A, r, x);  \
+        break;
+        SYMGS_CHANGED_LENGTHS(SYMGS_SWEEP_CASE)
+#undef SYMGS_SWEEP_CASE
+    }
+
+    launch_symgs_halo_rows_branchfree(i, A, r, x);
+}
+
 // Launches the backward sweep of color i that continues from A.lower_sum
 static void launch_symgs_backward_sweep_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)
 {
@@ -1244,6 +1716,7 @@ static void launch_symgs_backward_sweep_branchfree(int i, const SparseMatrix& A,
   @param[in] A the known system matrix
   @param[in] r the input vector
   @param[inout] x On entry, x should contain relevant values, on exit x contains the result of one symmetric GS sweep with r as the RHS.
+  @param[in] kept_sums whether the forward sweep continues from the sums that ComputeSYMGSZeroGuess kept for the same A, r and x. Since that call only the prolongation of A may have changed x.
 
   @return returns 0 upon success and non-zero otherwise
 
@@ -1251,7 +1724,7 @@ static void launch_symgs_backward_sweep_branchfree(int i, const SparseMatrix& A,
 
   @see ComputeSYMGS_ref
 */
-int ComputeSYMGS(const SparseMatrix& A, const Vector& r, Vector& x)
+int ComputeSYMGS(const SparseMatrix& A, const Vector& r, Vector& x, bool kept_sums)
 {
     assert(x.localLength == A.localNumberOfColumns);
 
@@ -1278,7 +1751,8 @@ int ComputeSYMGS(const SparseMatrix& A, const Vector& r, Vector& x)
     {
         if(A.ell_width == 27)
         {
-            if(resumes_lower_sum(i, A))             launch_symgs_forward_sweep_branchfree(i, A, r, x);
+            if(kept_sums && keeps_upper_sum(i, A))  launch_symgs_forward_sweep_keep(i, A, r, x);
+            else if(resumes_lower_sum(i, A))        launch_symgs_forward_sweep_branchfree(i, A, r, x);
             else if(A.sizes[i] < SYMGS_SMALL_COLOR) LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep_branchfree, 256, 27)
             else if(BranchFreeRows())               LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep_branchfree, 1024, 27)
             else                                    LAUNCH_SYMGS_SWEEP(kernel_symgs_sweep, 1024, 27)
@@ -1355,6 +1829,47 @@ static bool launch_back_sweep_branchfree(int i, const SparseMatrix& A, Vector& x
     return false;
 }
 
+template <int CHG>
+static void launch_back_sweep_keep_len(int i, const SparseMatrix& A, Vector& x)
+{
+    dim3 blocks((A.sizes[i] - 1) / 1024 + 1);
+    dim3 threads(1024);
+
+    switch(A.upper_keep[i])
+    {
+#define SYMGS_SWEEP_CASE(KEEP)                                                                  \
+    case KEEP:                                                                                  \
+        kernel_backward_sweep_0_keep<1024, KEEP, CHG><<<blocks, threads, 0, stream_interior>>>( \
+            A.localNumberOfRows,                                                                \
+            A.sizes[i],                                                                         \
+            A.offsets[i],                                                                       \
+            A.first_changed,                                                                    \
+            A.ell_col_ind,                                                                      \
+            A.ell_val,                                                                          \
+            A.diag_idx,                                                                         \
+            A.inv_diag,                                                                         \
+            x.d_values,                                                                         \
+            A.lower_sum);                                                                       \
+        break;
+        SYMGS_KEEP_LENGTHS(SYMGS_SWEEP_CASE)
+#undef SYMGS_SWEEP_CASE
+    }
+}
+
+// Launches the backward sweep of color i that keeps sums in A.lower_sum
+static void launch_back_sweep_keep(int i, const SparseMatrix& A, Vector& x)
+{
+    switch(A.upper_len[i] - A.upper_keep[i])
+    {
+#define SYMGS_SWEEP_CASE(CHG)                      \
+    case CHG:                                      \
+        launch_back_sweep_keep_len<CHG>(i, A, x);  \
+        break;
+        SYMGS_CHANGED_LENGTHS(SYMGS_SWEEP_CASE)
+#undef SYMGS_SWEEP_CASE
+    }
+}
+
 template<int FUF>
 void launch_fwd_sweep(int i, const SparseMatrix& A, const Vector& r, Vector& x, hipStream_t stream_interior) {
     kernel_forward_sweep_0<1024, true, FUF><<<(A.sizes[i] - 1) / 1024 + 1, 1024, 0, stream_interior>>>(
@@ -1411,7 +1926,9 @@ void select_bck_unroll_factor(int i, const SparseMatrix& A, const Vector& r, Vec
     }
 }
 
-int ComputeSYMGSZeroGuess(const SparseMatrix& A, const Vector& r, Vector& x)
+// With keep_sums the backward sweep keeps sums in A.lower_sum, for a
+// ComputeSYMGS with kept_sums that follows
+int ComputeSYMGSZeroGuess(const SparseMatrix& A, const Vector& r, Vector& x, bool keep_sums)
 {
     assert(x.localLength == A.localNumberOfColumns);
     assert(A.ell_width == 27 && "Can't use unroll mask here");
@@ -1440,7 +1957,11 @@ int ComputeSYMGSZeroGuess(const SparseMatrix& A, const Vector& r, Vector& x)
     // Solve U
     for(index_int_t i = A.ublocks; i >= 0; --i)
     {
-        if(!branchfree || !launch_back_sweep_branchfree(i, A, x))
+        if(keep_sums && keeps_upper_sum(i, A))
+        {
+            launch_back_sweep_keep(i, A, x);
+        }
+        else if(!branchfree || !launch_back_sweep_branchfree(i, A, x))
         {
             select_bck_unroll_factor(i, A, r, x, stream_interior);
         }

@@ -97,6 +97,7 @@ int OptimizeProblem(SparseMatrix & A, CGData & data, Vector & b, Vector & x, Vec
 
     // Row entries visited by the branch-free sweeps
     ExtractSweepLengths(A);
+    ExtractKeptSweepLengths(A);
 
     // Permute vectors
     PermuteVector(A.localNumberOfRows, b, A.perm);
@@ -140,6 +141,7 @@ int OptimizeProblem(SparseMatrix & A, CGData & data, Vector & b, Vector & x, Vec
 
         // Row entries visited by the branch-free sweeps
         ExtractSweepLengths(*M);
+        ExtractKeptSweepLengths(*M);
 
         // Go to next level in hierarchy
         M = M->Ac;

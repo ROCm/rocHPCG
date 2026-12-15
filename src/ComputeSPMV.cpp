@@ -53,13 +53,8 @@
 #include <climits>
 #include <cstdint>
 
-#if defined(HPCG_TDM_SPMV) && __has_include(<hip/amd_detail/amd_gfx1250_TDM.h>)
-#define HPCG_TDM_DISPATCH
-#if (defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__gfx12_5_generic__)) && \
-    __has_builtin(__builtin_amdgcn_tensor_load_to_lds) && __has_builtin(__builtin_amdgcn_s_wait_tensorcnt)
-#include <hip/amd_detail/amd_gfx1250_TDM.h>
-#define HPCG_TDM_DEVICE
-#endif
+#ifdef HPCG_TDM_SPMV
+#include "Gfx1250Tdm.hpp"
 #endif
 
 // Blocks of all colors covering the same region of the grid run together,
@@ -199,46 +194,14 @@ struct alignas(128) EllPanel
     index_int_t col[panel_slots * tile_rows];
 };
 
-// Each architecture in a fat binary has its own device pass. In particular,
-// seeing the descriptor header on the host does not guarantee TDM codegen.
-__device__ __constant__ bool tdm_compiled =
 #ifdef HPCG_TDM_DEVICE
-    sizeof(index_int_t) == 4;
-#else
-    false;
-#endif
-
-#ifdef HPCG_TDM_DEVICE
-template <typename T>
-__device__ __forceinline__ void load_rectangle(T* dst, const T* src, unsigned m, unsigned rows)
-{
-    // Row-contiguous dwords, one ELL slot per pitched line. Transfer doubles
-    // bit-for-bit as pairs of dwords. A tail packs only its live rows in LDS.
-    constexpr unsigned words = sizeof(T) / sizeof(uint32_t);
-    gfx1250_TDM_GROUP0 addr{};
-    addr.globalAddr(reinterpret_cast<uintptr_t>(src));
-    addr.ldsAddr(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst)));
-    gfx1250_TDM_GROUP1 shape{};
-    shape.dataSize(2); // 32-bit elements
-    shape.tensorDim0(rows * words);
-    shape.tileDim0(rows * words);
-    shape.tensorDim1(panel_slots);
-    shape.tileDim1(panel_slots);
-    // m is a nonnegative 32-bit index, so even the FP64 dword pitch fits.
-    // Some HIP versions shift a 32-bit argument by 32 in tensorDim0Stride().
-    shape.m_tensor_dim0_stride_lo = m * words;
-    const __hip_uint32x4 zero4{};
-    const __hip_uint32x8 zero8{};
-    __builtin_amdgcn_tensor_load_to_lds(addr.m_bitfield, shape.m_bitfield, zero4, zero4, zero8, 0);
-}
-
 __device__ __forceinline__ void load_panel(EllPanel& panel, const index_int_t* col,
                                            const double* val, unsigned m, unsigned rows)
 {
-    if(__builtin_amdgcn_readfirstlane(threadIdx.x) == 0) // one producer wave
+    if(gfx1250_tdm::producer_wave())
     {
-        load_rectangle(panel.val, val, m, rows);
-        load_rectangle(panel.col, col, m, rows);
+        gfx1250_tdm::load_rectangle(panel.val, val, m, rows, panel_slots);
+        gfx1250_tdm::load_rectangle(panel.col, col, m, rows, panel_slots);
     }
 }
 #endif
@@ -264,10 +227,7 @@ void kernel_spmv_ell_tdm(unsigned m, unsigned rows_per_color,
 #pragma unroll
     for(unsigned p = 0; p < panel_count; ++p)
     {
-        // The producer drains its copies before the rendezvous. All waves
-        // also finish reading the old panel before the producer recycles it.
-        __builtin_amdgcn_s_wait_tensorcnt(0);
-        __syncthreads();
+        gfx1250_tdm::wait_panel_ready();
         if(p + 1 < panel_count)
         {
             const size_t next = first + size_t(p + 1) * panel_slots * m;
@@ -290,22 +250,6 @@ void kernel_spmv_ell_tdm(unsigned m, unsigned rows_per_color,
     }
     if(lane < rows) __builtin_nontemporal_store(sum, y + row);
 #endif
-}
-
-bool use_tdm_spmv()
-{
-    static thread_local int cached_device = -1;
-    static thread_local bool available = false;
-    int device;
-    HIP_CHECK(hipGetDevice(&device));
-    if(device != cached_device)
-    {
-        available = false;
-        if(ArchStartsWith("gfx1250"))
-            HIP_CHECK(hipMemcpyFromSymbol(&available, HIP_SYMBOL(tdm_compiled), sizeof(available)));
-        cached_device = device;
-    }
-    return available;
 }
 
 void launch_spmv_ell_tdm(const SparseMatrix& A, const Vector& x, Vector& y)
@@ -393,7 +337,7 @@ int ComputeSPMV(const SparseMatrix& A, Vector& x, Vector& y)
     if(&y != A.mgData->Axf && A.ell_width == 27 && A.localNumberOfRows > 0)
     {
 #ifdef HPCG_TDM_DISPATCH
-        if(A.localNumberOfRows <= INT_MAX && use_tdm_spmv())
+        if(A.localNumberOfRows <= INT_MAX && gfx1250_tdm::available())
             launch_spmv_ell_tdm(A, x, y);
         else
 #endif

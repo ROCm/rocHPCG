@@ -38,6 +38,14 @@
 #include <algorithm>
 #include <hip/hip_runtime_api.h>
 
+namespace {
+constexpr size_t pool_alignment = 1UL << 21;
+constexpr size_t pool_bytes(size_t bytes)
+{
+    return bytes == 0 ? 0 : ((bytes - 1) / pool_alignment + 1) * pool_alignment;
+}
+}
+
 hipAllocator_t::hipAllocator_t(void)
 {
     // Initialize sizes
@@ -63,28 +71,53 @@ hipError_t hipAllocator_t::Initialize(int rank,
 {
     this->rank_ = rank;
 
-    size_t size = this->ComputeMaxMemoryRequirements_(nprocs, nx, ny, nz);
-    size = std::max(size, 1UL << 27);
+    size_t tile_bytes;
+    const size_t required = ComputeMaxMemoryRequirements_(nprocs, nx, ny, nz, tile_bytes);
+    constexpr size_t minimum = 1UL << 27;
+    const size_t base = std::max(required, minimum);
 
     size_t free_mem;
     size_t total_mem;
     HIP_CHECK(hipMemGetInfo(&free_mem, &total_mem));
 
-    if(size > free_mem)
+    if(base > free_mem)
     {
         if(rank == 0)
         {
             fprintf(stderr, "Insufficient memory. Requesting %lu MB (%lu MB currently available)\n",
-                    size >> 20,
+                    base >> 20,
                     free_mem >> 20);
         }
 
         return hipErrorMemoryAllocation;
     }
 
-    RETURN_IF_HIP_ERROR(hipMalloc((void**)&this->buffer_, size));
-    RETURN_IF_HIP_ERROR(hipMemset(this->buffer_, 0, size));
+    // Tags are optional: don't displace mandatory allocations or reject a
+    // geometry that fit the original pool. The free-memory snapshot can race
+    // another rank's allocation, so also handle OOM on the enlarged request.
+    bool budget = tile_bytes != 0 && tile_bytes <= free_mem - required;
+    size_t size = budget ? std::max(required + tile_bytes, minimum) : base;
+    char* buffer = nullptr;
+    hipError_t err = hipMalloc(reinterpret_cast<void**>(&buffer), size);
+    if(err == hipErrorMemoryAllocation && size > base)
+    {
+        const auto pending = hipGetLastError();
+        if(pending != hipErrorMemoryAllocation)
+            RETURN_IF_HIP_ERROR(pending);
+        budget = false;
+        size = base;
+        err = hipMalloc(reinterpret_cast<void**>(&buffer), size);
+    }
+    RETURN_IF_HIP_ERROR(err);
+    err = hipMemset(buffer, 0, size);
+    if(err != hipSuccess)
+    {
+        HIP_CHECK(hipFree(buffer));
+        return err;
+    }
 
+    this->buffer_ = buffer;
+    this->backward_tile_budget_ = budget;
     this->total_mem_ = size;
     this->free_mem_ = size;
 
@@ -103,6 +136,8 @@ hipError_t hipAllocator_t::Clear(void)
     {
         RETURN_IF_HIP_ERROR(hipFree(this->buffer_));
 
+        this->buffer_ = nullptr;
+        this->backward_tile_budget_ = false;
         this->total_mem_ = 0;
         this->free_mem_ = 0;
         this->used_mem_ = 0;
@@ -113,8 +148,7 @@ hipError_t hipAllocator_t::Clear(void)
 
 hipError_t hipAllocator_t::Alloc(void** ptr, size_t size)
 {
-    // Align by 2MB
-    size = ((size - 1) / (1 << 21) + 1) * (1 << 21);
+    size = pool_bytes(size);
 
     // Check if sufficient free memory available
     if(this->free_mem_ < size)
@@ -209,8 +243,7 @@ hipError_t hipAllocator_t::Alloc(void** ptr, size_t size)
 
 hipError_t hipAllocator_t::Realloc(void* ptr, size_t size)
 {
-    // Align by 2MB
-    size = ((size - 1) / (1 << 21) + 1) * (1 << 21);
+    size = pool_bytes(size);
 
     std::list<hipMemObject_t*>::iterator it = this->objects_.begin();
 
@@ -279,13 +312,18 @@ hipError_t hipAllocator_t::Free(void* ptr)
 size_t hipAllocator_t::ComputeMaxMemoryRequirements_(int nprocs,
                                                      index_int_t nx,
                                                      index_int_t ny,
-                                                     index_int_t nz) const
+                                                     index_int_t nz,
+                                                     size_t& tile_bytes) const
 {
     index_int_t m = nx * ny * nz;
     int numberOfMgLevels = 4;
 
     // Alignment
-    size_t align = 1 << 21;
+    constexpr size_t align = pool_alignment;
+
+    // Each level has at most one device tag allocation. Round separately,
+    // just as Alloc does; the host color table and per-workgroup LDS aren't pooled.
+    tile_bytes = pool_bytes(MaxBackwardTileBytes(m));
 
     // rhs, initial guess and exact solution vectors
     size_t size = ((sizeof(double) * m - 1) / align + 1) * align * 3;
@@ -353,6 +391,7 @@ size_t hipAllocator_t::ComputeMaxMemoryRequirements_(int nprocs,
 #endif
         // New dimension
         m /= 8;
+        tile_bytes += pool_bytes(MaxBackwardTileBytes(m));
 
         // mtxIndL and matrixValues
         size += ((sizeof(double) * 27 * m - 1) / align + 1) * align * 2;

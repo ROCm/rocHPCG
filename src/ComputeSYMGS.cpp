@@ -50,9 +50,17 @@
 #include "ExchangeHalo.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <vector>
 #include <hip/hip_runtime.h>
 #include <rocprim/rocprim.hpp>
+
+#ifdef HPCG_TDM_SYMGS
+#include "Gfx1250Tdm.hpp"
+#ifdef HPCG_TDM_DISPATCH
+#include "ForwardTdm.hpp"
+#endif
+#endif
 
 #define LAUNCH_SYMGS_SWEEP(kernel, blocksize, width)                \
     {                                                               \
@@ -1456,7 +1464,25 @@ static bool keeps_upper_sum(int i, const SparseMatrix& A)
     return A.upper_keep != NULL && A.upper_keep[i] > 0;
 }
 
-void ExtractKeptSweepLengths(SparseMatrix& A)
+#ifdef HPCG_TDM_DISPATCH
+#include "BackwardTdm.hpp"
+#endif
+
+size_t MaxBackwardTileBytes(local_int_t rows)
+{
+#ifdef HPCG_TDM_DISPATCH
+    if(rows >= SYMGS_SMALL_COLOR && rows <= INT_MAX && gfx1250_tdm::available())
+    {
+        const auto colors = std::min<local_int_t>(MAX_COLORS, rows / SYMGS_SMALL_COLOR);
+        // Each candidate color needs 1 + floor((n - 1) / tile_rows) tags.
+        // Account for its own tail, even when total rows is a multiple of 128.
+        return (colors + (rows - colors) / backward_tdm::tile_rows) * sizeof(signed char);
+    }
+#endif
+    return 0;
+}
+
+static void extract_kept_lengths(SparseMatrix& A)
 {
     // The sums are kept in A.lower_sum, by the branch-free sweeps
     if(!BranchFreeRows() || A.mgData == NULL || A.lower_sum == NULL || A.ell_width != 27)
@@ -1568,6 +1594,14 @@ void ExtractKeptSweepLengths(SparseMatrix& A)
     }
 }
 
+void ExtractKeptSweepLengths(SparseMatrix& A)
+{
+    extract_kept_lengths(A);
+#ifdef HPCG_TDM_DISPATCH
+    backward_tdm::setup(A);
+#endif
+}
+
 // Sweeps the rows of color i with halo columns
 static void launch_symgs_halo_rows_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)
 {
@@ -1672,6 +1706,14 @@ static void launch_symgs_forward_sweep_keep(int i, const SparseMatrix& A, const 
 // Launches the backward sweep of color i that continues from A.lower_sum
 static void launch_symgs_backward_sweep_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)
 {
+#ifdef HPCG_TDM_DISPATCH
+    if(backward_tdm::launch<backward_tdm::Sweep::post>(i, A, x))
+    {
+        launch_symgs_halo_rows_branchfree(i, A, r, x);
+        return;
+    }
+#endif
+
     dim3 blocks((A.sizes[i] - 1) / 1024 + 1);
     dim3 threads(1024);
 
@@ -1774,27 +1816,35 @@ int ComputeSYMGS(const SparseMatrix& A, const Vector& r, Vector& x, bool kept_su
     return 0;
 }
 
+template <int LEN>
+static void launch_fwd_len(int i, const SparseMatrix& A, const Vector& r, Vector& x)
+{
+    const auto n = A.sizes[i];
+#ifdef HPCG_TDM_DISPATCH
+    if constexpr(LEN >= 16)
+    {
+        if(n > 0 && A.localNumberOfRows <= INT_MAX && gfx1250_tdm::available())
+        {
+            constexpr unsigned rows = forward_tdm::tile_rows;
+            forward_tdm::kernel_forward_tdm<LEN><<<(n - 1) / rows + 1, rows, 0, stream_interior>>>(
+                A.localNumberOfRows, n, A.offsets[i], A.ell_col_ind, A.ell_val,
+                A.diag_idx, A.inv_diag, r.d_values, x.d_values);
+            HIP_CHECK(hipGetLastError());
+            return;
+        }
+    }
+#endif
+    kernel_forward_sweep_0_branchfree<1024, LEN><<<(n - 1) / 1024 + 1, 1024, 0, stream_interior>>>(
+        A.localNumberOfRows, n, A.offsets[i], A.ell_col_ind, A.ell_val,
+        A.diag_idx, A.inv_diag, r.d_values, x.d_values);
+}
+
 // Launches the branch-free forward sweep of color i, if there is one
 static bool launch_fwd_sweep_branchfree(int i, const SparseMatrix& A, const Vector& r, Vector& x)
 {
-    dim3 blocks((A.sizes[i] - 1) / 1024 + 1);
-    dim3 threads(1024);
-
     switch(A.lower_len[i])
     {
-#define SYMGS_SWEEP_CASE(LEN)                                                                   \
-    case LEN:                                                                                   \
-        kernel_forward_sweep_0_branchfree<1024, LEN><<<blocks, threads, 0, stream_interior>>>(  \
-            A.localNumberOfRows,                                                                \
-            A.sizes[i],                                                                         \
-            A.offsets[i],                                                                       \
-            A.ell_col_ind,                                                                      \
-            A.ell_val,                                                                          \
-            A.diag_idx,                                                                         \
-            A.inv_diag,                                                                         \
-            r.d_values,                                                                         \
-            x.d_values);                                                                        \
-        return true;
+#define SYMGS_SWEEP_CASE(LEN) case LEN: launch_fwd_len<LEN>(i, A, r, x); return true;
         SYMGS_SWEEP_LENGTHS(SYMGS_SWEEP_CASE)
 #undef SYMGS_SWEEP_CASE
     }
@@ -1805,6 +1855,10 @@ static bool launch_fwd_sweep_branchfree(int i, const SparseMatrix& A, const Vect
 // Launches the branch-free backward sweep of color i, if there is one
 static bool launch_back_sweep_branchfree(int i, const SparseMatrix& A, Vector& x)
 {
+#ifdef HPCG_TDM_DISPATCH
+    if(backward_tdm::launch<backward_tdm::Sweep::zero>(i, A, x)) return true;
+#endif
+
     dim3 blocks((A.sizes[i] - 1) / 1024 + 1);
     dim3 threads(1024);
 
@@ -1859,6 +1913,10 @@ static void launch_back_sweep_keep_len(int i, const SparseMatrix& A, Vector& x)
 // Launches the backward sweep of color i that keeps sums in A.lower_sum
 static void launch_back_sweep_keep(int i, const SparseMatrix& A, Vector& x)
 {
+#ifdef HPCG_TDM_DISPATCH
+    if(backward_tdm::launch<backward_tdm::Sweep::keep>(i, A, x)) return;
+#endif
+
     switch(A.upper_len[i] - A.upper_keep[i])
     {
 #define SYMGS_SWEEP_CASE(CHG)                      \

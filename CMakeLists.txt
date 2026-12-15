@@ -85,6 +85,7 @@ option(BUILD_TEST "Build rocHPCG single-node test" OFF)
 option(OPT_MEMMGMT "Build with memory management module" ON)
 option(OPT_DEFRAG "Build with memory management defragmentation" ON)
 option(OPT_TDM_SPMV "Use tensor DMA for interior SpMV on supported gfx1250 builds" ON)
+option(OPT_TDM_SYMGS "Use tensor DMA for eligible smoother sweeps on supported gfx1250 builds" ON)
 option(GPU_AWARE_MPI "Enable use of GPU-Aware MPI functionality" OFF)
 
 # roctx Markers

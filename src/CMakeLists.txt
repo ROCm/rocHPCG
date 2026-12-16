@@ -193,6 +193,8 @@ endif()
 # Target properties
 set_target_properties(rochpcg PROPERTIES VERSION ${rochpcg_VERSION})
 set_property(TARGET rochpcg PROPERTY HIP_ARCHITECTURES ${GPU_TARGETS})
+# The HIP linker can default to PIE even when the host C++ compiler does not.
+set_property(TARGET rochpcg PROPERTY POSITION_INDEPENDENT_CODE ON)
 if(BUILD_TEST)
   set_target_properties(rochpcg PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
   set_target_properties(rochpcg PROPERTIES OUTPUT_NAME "rochpcg-test")
